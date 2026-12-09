@@ -4,13 +4,14 @@ import { supabase, errText, BUCKET } from '../lib/supabase'
 import { useAuth } from '../lib/auth'
 import { detectKind, detectOrg, detectCategory } from '../lib/meta'
 import { messageTe, messageTeFull, type Doc } from '../lib/telugu'
+import { withLink } from '../lib/ai'
 import { DocFields, docLink } from './DocView'
 import { ErrorBox, copyText, shareText } from '../ui'
 
 type F = { kind: string; organisation: string; doc_no: string; doc_date: string; issued_by: string; subject: string; reference_nos: string; category: string }
 type Item = {
   key: string; name: string; file?: File; status: 'waiting' | 'reading' | 'ready' | 'saving' | 'saved' | 'duplicate' | 'error'
-  note?: string; f: F; filled: string[]; te?: { s: string; b: string }; teState?: string; text?: string; pages?: number; sha?: string; savedId?: string; dupId?: string
+  note?: string; f: F; filled: string[]; te?: { s: string; b: string }; teState?: string; ai?: string; text?: string; pages?: number; sha?: string; savedId?: string; dupId?: string
 }
 const EMPTY: F = { kind: 'Other', organisation: '', doc_no: '', doc_date: '', issued_by: '', subject: '', reference_nos: '', category: '' }
 
@@ -68,12 +69,14 @@ export default function Add() {
         extracted_text: it.text?.slice(0, 290000) || null, file_path: path, file_name: it.name, mime_type: it.file.type, size_bytes: it.file.size, sha256: it.sha, pages: it.pages ?? null }).select('id').single()
       if (ins.error) throw ins.error
       patch(it.key, { status: 'saved', savedId: ins.data.id, note: '', teState: 'Preparing the full Telugu message…' })
+      // Written WhatsApp message (server); falls back to the translation below if the writer is unavailable.
+      import('../lib/ai').then(A => A.aiMessage(ins.data.id).then(m => patch(it.key, { ai: m, teState: '' })).catch(() => {}))
       // Translate the whole letter now and store it, so every reader gets it instantly.
       import('../lib/body').then(async B => {
         try {
           const body = B.extractBody(it.text); const s = await B.translateTe(f.subject)
           const b = body ? await B.translateTe(body, (i, n) => patch(it.key, { teState: `Translating the full letter to Telugu… ${Math.round(i / Math.max(1, n) * 100)}%` })) : ''
-          patch(it.key, { te: { s, b }, teState: '' })
+          patch(it.key, { te: { s, b } }); setItems(xs => xs.map(x => x.key === it.key && !x.ai ? { ...x, teState: '' } : x))
           await supabase.rpc('gl_save_telugu', { p_id: ins.data.id, p_subject: s, p_body: b })
         } catch { patch(it.key, { teState: 'Full Telugu translation could not be prepared now — open the document to try again.' }) }
       })
@@ -111,7 +114,7 @@ function ItemCard({ it, onChange, onSave, onRemove }: { it: Item; onChange: (f: 
     <div className="p-4">
       {it.note && <div className={'text-sm mb-3 ' + (it.status === 'error' ? 'text-red-700' : it.status === 'duplicate' ? 'text-amber-800' : 'text-slate-600')}>{(it.status === 'reading' || it.status === 'waiting') && <span className="inline-block w-3 h-3 mr-2 border-2 border-navy-300 border-t-navy-800 rounded-full animate-spin align-middle" />}{it.note}
         {it.dupId && <> <Link className="underline font-semibold" to={`/d/${it.dupId}`}>Open it</Link></>}</div>}
-      {it.status === 'saved' && it.savedId && <SavedBox id={it.savedId} d={previewDoc} te={it.te} teState={it.teState} />}
+      {it.status === 'saved' && it.savedId && <SavedBox id={it.savedId} d={previewDoc} te={it.te} teState={it.teState} ai={it.ai} />}
       {(it.status === 'ready' || it.status === 'saving' || (it.status === 'duplicate' && it.f.subject)) && <>
         {it.filled.length > 0 && <div className="text-xs text-emerald-700 mb-2">✓ {it.filled.length} details filled from the document (green). Check once.</div>}
         <DocFields f={it.f} s={s} hl={it.filled} />
@@ -123,17 +126,17 @@ function ItemCard({ it, onChange, onSave, onRemove }: { it: Item; onChange: (f: 
     </div>
   </div>
 }
-function SavedBox({ id, d, te, teState }: { id: string; d: Doc; te?: { s: string; b: string }; teState?: string }) {
+function SavedBox({ id, d, te, teState, ai }: { id: string; d: Doc; te?: { s: string; b: string }; teState?: string; ai?: string }) {
   const [c, setC] = useState(false)
-  const msg = te ? messageTeFull({ ...d, id }, te.s, te.b, docLink(id)) : messageTe({ ...d, id }, docLink(id))
+  const msg = ai ? withLink(ai, docLink(id)) : te ? messageTeFull({ ...d, id }, te.s, te.b, docLink(id)) : messageTe({ ...d, id }, docLink(id))
   return <div>
     <div className="flex flex-wrap gap-2 items-center">
-      <span className="text-sm text-emerald-800 font-semibold mr-auto">Saved. {te ? 'Full Telugu message ready — share it now:' : ''}</span>
-      <button className="btn-primary h-9" disabled={!te && !!teState && !teState.startsWith('Full')} onClick={async () => { setC(await copyText(msg)); setTimeout(() => setC(false), 2000) }}>{c ? '✓ Copied' : '📋 Copy Telugu message'}</button>
-      <button className="btn h-9 bg-[#25D366] text-white" disabled={!te && !!teState && !teState.startsWith('Full')} onClick={() => shareText(msg)}>WhatsApp</button>
+      <span className="text-sm text-emerald-800 font-semibold mr-auto">Saved. {ai || te ? 'Telugu message ready — share it now:' : ''}</span>
+      <button className="btn-primary h-9" disabled={!ai && !te && !!teState && !teState.startsWith('Full')} onClick={async () => { setC(await copyText(msg)); setTimeout(() => setC(false), 2000) }}>{c ? '✓ Copied' : '📋 Copy Telugu message'}</button>
+      <button className="btn h-9 bg-[#25D366] text-white" disabled={!ai && !te && !!teState && !teState.startsWith('Full')} onClick={() => shareText(msg)}>WhatsApp</button>
       <Link className="btn-ghost h-9 bg-white" to={`/d/${id}`}>Open</Link>
     </div>
-    {teState && <div className={'text-sm mt-2 ' + (teState.startsWith('Full') ? 'text-amber-700' : 'text-navy-700 animate-pulse')}>⏳ {teState}</div>}
-    {te && <details className="mt-2"><summary className="text-sm font-semibold cursor-pointer">See the full Telugu message</summary><pre className="whitespace-pre-wrap text-sm bg-[#e7fbe0] border border-[#c7eebb] rounded-xl p-3 mt-2 font-sans max-h-[50vh] overflow-auto">{msg}</pre></details>}
+    {teState && !ai && <div className={'text-sm mt-2 ' + (teState.startsWith('Full') ? 'text-amber-700' : 'text-navy-700 animate-pulse')}>⏳ {teState}</div>}
+    {(ai || te) && <details className="mt-2" open={!!ai}><summary className="text-sm font-semibold cursor-pointer">See the full Telugu message</summary><pre className="whitespace-pre-wrap text-sm bg-[#e7fbe0] border border-[#c7eebb] rounded-xl p-3 mt-2 font-sans max-h-[50vh] overflow-auto">{msg}</pre></details>}
   </div>
 }

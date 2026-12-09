@@ -4,11 +4,12 @@ import { supabase, errText, fileUrl } from '../lib/supabase'
 import { useAuth } from '../lib/auth'
 import { messageTe, messageEn, messageTeFull, toTelugu, fmtD, KIND_EN, type Doc } from '../lib/telugu'
 import { extractBody, translateTe } from '../lib/body'
+import { aiMessage, withLink } from '../lib/ai'
 import { KINDS, ORGS, CATEGORIES } from '../lib/meta'
 import { KindBadge, Spinner, ErrorBox, copyText, shareText } from '../ui'
 
 const COLS = 'id, kind, doc_no, doc_date, issued_by, organisation, subject, reference_nos, category, file_path, mime_type, uploader_name, created_at, uploaded_by, pages'
-const FULL = COLS + ', extracted_text, subject_te, body_te'
+const FULL = COLS + ', extracted_text, subject_te, body_te, wa_te'
 export const docLink = (id: string) => `${location.origin}${location.pathname}#/d/${id}`
 
 /** Pulls the number part of each reference ("225/JS(Per.)/2026") so related orders already in the library can be linked. */
@@ -23,7 +24,7 @@ const core = (no: string | null) => { const m = no?.match(/No\.?\s*([0-9]{1,6}(?
 export default function DocView() {
   const { id } = useParams(); const nav = useNavigate(); const { session, isMod } = useAuth()
   const [d, setD] = useState<Doc | null | undefined>(undefined); const [err, setErr] = useState<string | null>(null)
-  const [lang, setLang] = useState<'full' | 'te' | 'en'>('full'); const [tr, setTr] = useState<{ s: string; b: string } | null>(null); const [trState, setTrState] = useState<string | null>(null); const [copied, setCopied] = useState(false); const [edit, setEdit] = useState(false)
+  const [lang, setLang] = useState<'ai' | 'full' | 'te' | 'en'>('ai'); const [ai, setAi] = useState<string | null>(null); const [aiState, setAiState] = useState<string | null>(null); const [tr, setTr] = useState<{ s: string; b: string } | null>(null); const [trState, setTrState] = useState<string | null>(null); const [copied, setCopied] = useState(false); const [edit, setEdit] = useState(false)
   const [related, setRelated] = useState<Doc[]>([]); const [citedBy, setCitedBy] = useState<Doc[]>([])
   async function load() {
     const r = await supabase.from('gl_docs').select(FULL).eq('id', id!).maybeSingle()
@@ -31,6 +32,18 @@ export default function DocView() {
     setD(r.data as Doc | null)
   }
   useEffect(() => { setD(undefined); load() }, [id]) // eslint-disable-line react-hooks/exhaustive-deps
+  async function runAi(regen = false) {
+    if (!d) return
+    if (!session) { setAiState('signin'); return }
+    setAiState('Writing the Telugu WhatsApp message… (10–30 seconds)')
+    try { setAi(await aiMessage(d.id, regen)); setAiState(null) }
+    catch (e) { const m = e instanceof Error ? e.message : String(e); setAiState(m === 'not_configured' ? 'notcfg' : 'err:' + m) }
+  }
+  useEffect(() => {
+    if (!d) return
+    const w = (d as Doc & { wa_te?: string | null }).wa_te
+    if (w) { setAi(w); setAiState(null) } else { setAi(null); runAi() }
+  }, [d, session]) // eslint-disable-line react-hooks/exhaustive-deps
   useEffect(() => {
     if (!d) return
     if (d.body_te || d.subject_te) { setTr({ s: d.subject_te || '', b: d.body_te || '' }); setTrState(null); return }
@@ -62,7 +75,7 @@ export default function DocView() {
   if (d === undefined) return <Spinner />
   if (!d) return <div className="card p-8 text-center"><ErrorBox msg={err} />This document is not available. <Link className="underline" to="/">Back to library</Link></div>
   const link = docLink(d.id)
-  const msg = lang === 'en' ? messageEn(d, link) : lang === 'te' || !tr ? messageTe(d, link) : messageTeFull(d, tr.s, tr.b, link)
+  const msg = lang === 'ai' ? (ai ? withLink(ai, link) : '') : lang === 'en' ? messageEn(d, link) : lang === 'te' || !tr ? messageTe(d, link) : messageTeFull(d, tr.s, tr.b, link)
   const url = d.file_path ? fileUrl(d.file_path) : ''
   const canEdit = !!session && (d.uploaded_by === session.user.id || isMod)
 
@@ -95,15 +108,19 @@ export default function DocView() {
     <div className="lg:col-span-2 space-y-4">
       <div className="card p-4 lg:sticky lg:top-20">
         <div className="flex items-center justify-between mb-2"><div className="font-bold">WhatsApp message</div>
-          <div className="flex rounded-lg border border-slate-300 overflow-hidden text-sm">{(['full', 'te', 'en'] as const).map(l => <button key={l} className={'px-3 h-8 ' + (lang === l ? 'bg-navy-800 text-white' : 'bg-white')} onClick={() => setLang(l)}>{l === 'full' ? 'పూర్తి తెలుగు' : l === 'te' ? 'చిన్నది' : 'English'}</button>)}</div></div>
+          <div className="flex rounded-lg border border-slate-300 overflow-hidden text-sm">{(['ai', 'full', 'te', 'en'] as const).map(l => <button key={l} className={'px-2.5 h-8 text-xs sm:text-sm ' + (lang === l ? 'bg-navy-800 text-white' : 'bg-white')} onClick={() => setLang(l)}>{l === 'ai' ? '✨ సందేశం' : l === 'full' ? 'అనువాదం' : l === 'te' ? 'చిన్నది' : 'English'}</button>)}</div></div>
+        {lang === 'ai' && aiState && <div className={'text-sm mb-2 ' + (aiState.startsWith('Writing') ? 'text-navy-700 animate-pulse' : 'text-amber-800')}>
+          {aiState.startsWith('Writing') ? '⏳ ' + aiState : aiState === 'signin' ? <>The full Telugu message is prepared once by a signed-in user. <Link className="underline" to={`/login?next=/d/${d.id}`}>Sign in</Link> or see “అనువాదం”.</> : aiState === 'notcfg' ? 'The message writer is being set up. Meanwhile use “అనువాదం” (full translation).' : <>Could not prepare the message: {aiState.slice(4)} <button className="underline ml-1" onClick={() => runAi()}>Try again</button></>}
+        </div>}
         {lang === 'full' && trState && <div className="text-sm text-navy-700 mb-2 animate-pulse">⏳ {trState}</div>}
         {lang === 'full' && !trState && !tr && <div className="text-xs text-amber-700 mb-2">Full Telugu text is not available right now; showing the short message.</div>}
-        <pre className="whitespace-pre-wrap text-sm bg-[#e7fbe0] border border-[#c7eebb] rounded-xl p-3 max-h-[60vh] overflow-auto font-sans">{msg}</pre>
+        {msg && <pre className="whitespace-pre-wrap text-sm bg-[#e7fbe0] border border-[#c7eebb] rounded-xl p-3 max-h-[60vh] overflow-auto font-sans">{msg}</pre>}
         <div className="grid grid-cols-2 gap-2 mt-3">
-          <button className="btn-primary" onClick={async () => { const ok = await copyText(msg); setCopied(ok); setTimeout(() => setCopied(false), 2000) }}>{copied ? '✓ Copied' : '📋 Copy'}</button>
-          <button className="btn bg-[#25D366] text-white hover:brightness-105" disabled={lang === 'full' && !!trState} onClick={() => shareText(msg)}>Share on WhatsApp</button>
+          <button className="btn-primary" disabled={!msg} onClick={async () => { const ok = await copyText(msg); setCopied(ok); setTimeout(() => setCopied(false), 2000) }}>{copied ? '✓ Copied' : '📋 Copy'}</button>
+          <button className="btn bg-[#25D366] text-white hover:brightness-105" disabled={!msg || (lang === 'full' && !!trState)} onClick={() => shareText(msg)}>Share on WhatsApp</button>
         </div>
-        <p className="text-[11px] text-slate-500 mt-2">“పూర్తి తెలుగు” is a machine translation of the whole order (Google Translate); check names, numbers and dates against the original copy. “చిన్నది” is the short version.</p>
+        <p className="text-[11px] text-slate-500 mt-2">“✨ సందేశం” is written automatically from the whole letter; “అనువాదం” is a line-by-line machine translation; “చిన్నది” is the short version. Check names, numbers and dates against the original copy before posting.</p>
+        {lang === 'ai' && ai && canEdit && <button className="text-xs underline mt-1" onClick={() => runAi(true)}>↻ Write the message again</button>}
       </div>
       {(related.length > 0 || citedBy.length > 0) && <div className="card p-4">
         {related.length > 0 && <><div className="font-bold mb-2">Referred orders in the library</div><List items={related} /></>}

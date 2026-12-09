@@ -1,0 +1,130 @@
+// Writes a Telugu WhatsApp message for one document of the GO & Letters Library using Gemini.
+// The API key lives only in this function's secrets (GEMINI_API_KEY). Signed-in users only.
+import { createClient } from 'npm:@supabase/supabase-js@2'
+
+const CORS = { 'Access-Control-Allow-Origin': '*', 'Access-Control-Allow-Headers': 'authorization, x-client-info, apikey, content-type', 'Access-Control-Allow-Methods': 'POST, OPTIONS' }
+const json = (b: unknown, status = 200) => new Response(JSON.stringify(b), { status, headers: { ...CORS, 'Content-Type': 'application/json' } })
+const DAILY_LIMIT = 60
+
+const STYLE = `
+🎉 *శుభవార్త! జూనియర్ అసిస్టెంట్ పదోన్నతికి ఓరల్ ఇంటర్వ్యూ తేదీలు ఖరారు* 🎉
+
+🏢 *APGENCO – విద్యుత్ సౌధ, విజయవాడ*
+📄 *Memo No. JS(Per.)/.../176/2019*
+📅 తేదీ: *07.12.2026*
+
+📝 *విషయం:*
+APGENCO అకౌంట్స్ సర్వీస్‌లో *జూనియర్ అసిస్టెంట్* పోస్టుకు *అపాయింట్‌మెంట్ బై ట్రాన్స్‌ఫర్* — ... — *ఓరల్ ఇంటర్వ్యూ* నిర్వహణ.
+
+━━━━━━━━━━━━━━
+⚖️ *నేపథ్యం:*
+(2–4 short lines explaining the background in plain Telugu)
+
+✅ *ఎంపికైన వారు:*
+1️⃣ G. Rajesh (HC) – NSTPD
+2️⃣ ...
+
+━━━━━━━━━━━━━━
+🗓️ *ముఖ్యమైన తేదీలు:*
+📍 *Dr. NTTPS* → *14.12.2026*
+
+⚠️ *ముఖ్య గమనిక:*
+(what employees / offices must do, deadlines)
+
+✍️ *P.V.S.S. నాగేశ్వరరావు, జాయింట్ సెక్రటరీ (Per.)*
+
+━━━━━━━━━━━━━━
+💐 *అందరికీ హృదయపూర్వక శుభాకాంక్షలు!* 💪🙏
+📲 _ఈ సమాచారాన్ని సంబంధిత మిత్రులకు షేర్ చేయండి._`
+
+function prompt(d: Record<string, unknown>, text: string) {
+  return `You write WhatsApp messages in Telugu for government employees (APGENCO power-sector staff) about official orders, memos, circulars and letters.
+
+Read the document below and write ONE WhatsApp message in natural, easy Telugu that tells employees everything important in it — not just the subject.
+
+Rules:
+- Start with a short, eye-catching headline in bold (*...*) with 1–2 fitting emojis that says what the document means for employees (e.g. "శుభవార్త! ...", "ముఖ్య సమాచారం: ...", "2027 సెలవుల జాబితా విడుదల").
+- Then: organisation, document number (exactly as written), date, then *విషయం:* in Telugu.
+- Then cover ALL the substance: background, decisions/orders, every list (names, holidays, dates, places, amounts), conditions, deadlines, who must do what. Use short lines, numbered emoji lists (1️⃣ 2️⃣ … 🔟 1️⃣1️⃣) and section dividers (━━━━━━━━━━━━━━).
+- Keep every number, date, name, place, G.O./memo number, amount and percentage EXACTLY as in the document. Names of people and places stay in English letters. Do not invent anything that is not in the document. If something is unclear in the text, leave it out rather than guess.
+- Leave out employee ID numbers, phone numbers and addresses of individuals, and the "To" / "Copy to" distribution lists.
+- Mention who signed/issued it (name and designation) near the end.
+- End with one warm closing line only if the news is positive for employees (wishes/congratulations); for neutral or strict orders end with "📲 _ఈ సమాచారాన్ని సంబంధిత మిత్రులకు షేర్ చేయండి._".
+- Use WhatsApp formatting only (*bold*, _italic_). No markdown headings, no code blocks, no English explanation before or after the message. Keep it under about 3500 characters.
+
+Style example (format and tone only — the facts belong to a different memo):
+${STYLE}
+
+Document details already identified:
+Type: ${d.kind ?? ''} | Number: ${d.doc_no ?? ''} | Date: ${d.doc_date ?? ''} | Organisation: ${d.organisation ?? ''} | Issued by: ${d.issued_by ?? ''}
+Subject (English): ${d.subject ?? ''}
+References: ${d.reference_nos ?? ''}
+
+Full text of the document (read by OCR, may contain small spelling errors):
+"""
+${text}
+"""`
+}
+
+async function gemini(key: string, p: string): Promise<string> {
+  const models = [Deno.env.get('GEMINI_MODEL'), 'gemini-2.5-flash', 'gemini-flash-latest', 'gemini-2.0-flash'].filter(Boolean) as string[]
+  let last = ''
+  for (const m of models) {
+    const r = await fetch(`https://generativelanguage.googleapis.com/v1beta/models/${m}:generateContent?key=${encodeURIComponent(key)}`, {
+      method: 'POST', headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ contents: [{ role: 'user', parts: [{ text: p }] }], generationConfig: { temperature: 0.5, maxOutputTokens: 8192, ...(m.includes('2.5') ? { thinkingConfig: { thinkingBudget: 0 } } : {}) } }),
+    })
+    const j = await r.json().catch(() => ({}))
+    if (r.ok) {
+      const t = (j?.candidates?.[0]?.content?.parts || []).map((x: { text?: string }) => x.text || '').join('').trim()
+      if (t) return t
+      last = 'empty reply (' + (j?.candidates?.[0]?.finishReason || j?.promptFeedback?.blockReason || 'unknown') + ')'
+      continue
+    }
+    last = `${r.status} ${j?.error?.message || ''}`
+    if (r.status === 404 || r.status === 400 && /model/i.test(last)) continue
+    if (r.status === 429) throw new Error('busy')
+    if (r.status === 400 || r.status === 403) throw new Error('key: ' + last)
+  }
+  throw new Error(last || 'no model available')
+}
+
+Deno.serve(async (req) => {
+  if (req.method === 'OPTIONS') return new Response('ok', { headers: CORS })
+  try {
+    const token = (req.headers.get('Authorization') || '').replace(/^Bearer\s+/i, '')
+    const url = Deno.env.get('SUPABASE_URL')!, service = Deno.env.get('SUPABASE_SERVICE_ROLE_KEY')!
+    const admin = createClient(url, service, { auth: { persistSession: false } })
+    const { data: u } = await admin.auth.getUser(token)
+    const uid = u?.user?.id
+    if (!uid) return json({ error: 'Please sign in.' }, 401)
+
+    const { id, regenerate } = await req.json().catch(() => ({}))
+    if (typeof id !== 'string') return json({ error: 'Missing document.' }, 400)
+    const { data: d } = await admin.from('gl_docs').select('id, kind, doc_no, doc_date, organisation, issued_by, subject, reference_nos, extracted_text, wa_te, uploaded_by').eq('id', id).is('deleted_at', null).maybeSingle()
+    if (!d) return json({ error: 'Document not found.' }, 404)
+    if (d.wa_te && !regenerate) return json({ message: d.wa_te, cached: true })
+    if (d.wa_te && regenerate) {
+      const { data: m } = await admin.from('gl_moderators').select('user_id').eq('user_id', uid).maybeSingle()
+      if (d.uploaded_by !== uid && !m) return json({ message: d.wa_te, cached: true })
+    }
+    const key = Deno.env.get('GEMINI_API_KEY')
+    if (!key) return json({ error: 'not_configured' }, 503)
+
+    const day = new Date(Date.now() + 5.5 * 3600e3).toISOString().slice(0, 10)
+    const { data: usage } = await admin.from('gl_ai_usage').select('n').eq('user_id', uid).eq('day', day).maybeSingle()
+    if ((usage?.n || 0) >= DAILY_LIMIT) return json({ error: 'Daily limit reached for your account. Please try tomorrow.' }, 429)
+    await admin.from('gl_ai_usage').upsert({ user_id: uid, day, n: (usage?.n || 0) + 1 })
+
+    const text = String(d.extracted_text || '').slice(0, 30000)
+    let msg = await gemini(key, prompt(d, text))
+    msg = msg.replace(/^```[a-z]*\s*/i, '').replace(/```\s*$/, '').trim().slice(0, 60000)
+    await admin.from('gl_docs').update({ wa_te: msg, wa_te_at: new Date().toISOString() }).eq('id', id)
+    return json({ message: msg })
+  } catch (e) {
+    const m = e instanceof Error ? e.message : String(e)
+    if (m === 'busy') return json({ error: 'The message service is busy. Please try again in a minute.' }, 429)
+    if (m.startsWith('key:')) return json({ error: 'The message service key is not working. ' + m.slice(4) }, 502)
+    return json({ error: 'Could not prepare the message: ' + m }, 500)
+  }
+})
