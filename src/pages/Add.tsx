@@ -1,0 +1,125 @@
+import { useRef, useState } from 'react'
+import { Link } from 'react-router-dom'
+import { supabase, errText, BUCKET } from '../lib/supabase'
+import { useAuth } from '../lib/auth'
+import { detectKind, detectOrg, detectCategory } from '../lib/meta'
+import { messageTe, type Doc } from '../lib/telugu'
+import { DocFields, docLink } from './DocView'
+import { ErrorBox, copyText, waLink } from '../ui'
+
+type F = { kind: string; organisation: string; doc_no: string; doc_date: string; issued_by: string; subject: string; reference_nos: string; category: string }
+type Item = {
+  key: string; name: string; file?: File; status: 'waiting' | 'reading' | 'ready' | 'saving' | 'saved' | 'duplicate' | 'error'
+  note?: string; f: F; filled: string[]; text?: string; pages?: number; sha?: string; savedId?: string; dupId?: string
+}
+const EMPTY: F = { kind: 'Other', organisation: '', doc_no: '', doc_date: '', issued_by: '', subject: '', reference_nos: '', category: '' }
+
+export default function Add() {
+  const { session } = useAuth()
+  const [items, setItems] = useState<Item[]>([])
+  const [err, setErr] = useState<string | null>(null)
+  const busy = useRef(false); const queue = useRef<Item[]>([])
+  const patch = (key: string, p: Partial<Item>) => setItems(xs => xs.map(x => (x.key === key ? { ...x, ...p } : x)))
+
+  async function run() {
+    if (busy.current) return; busy.current = true
+    const X = await import('../lib/extract')
+    while (queue.current.length) {
+      const it = queue.current.shift()!
+      try {
+        patch(it.key, { status: 'reading', note: 'Reading…' })
+        const raw = it.file!
+        const isPdf = raw.type === 'application/pdf' || /\.pdf$/i.test(raw.name)
+        if (!isPdf && !raw.type.startsWith('image/')) throw new Error('Only PDF or image files can be added.')
+        const file = isPdf ? raw : await X.normaliseImage(raw)
+        if (file.size > 20 * 1024 * 1024) throw new Error('File is larger than 20 MB.')
+        const sha = await X.sha256(file)
+        const dup = await supabase.from('gl_docs').select('id').eq('sha256', sha).maybeSingle()
+        if (dup.data) { patch(it.key, { status: 'duplicate', file, sha, dupId: dup.data.id, note: 'Already in the library.' }); continue }
+        const x = await X.extractFile(file, (m, pct, pg, of) => patch(it.key, { note: (m === 'ocrLoad' ? 'Preparing text reading (first time ~1 min)…' : m === 'ocrPage' ? `Reading page ${pg} of ${of}…` : m === 'ocrRun' ? 'Reading text…' : 'Reading…') + (pct !== undefined ? ` ${pct}%` : '') }))
+        const sg = X.suggestFields(x.text)
+        const f: F = { ...EMPTY, doc_no: sg.letter_no || '', doc_date: sg.letter_date || '', issued_by: sg.sender || '', subject: sg.subject || '', reference_nos: sg.reference_nos || '',
+          kind: detectKind(sg.letter_no, x.text), organisation: detectOrg(x.text + ' ' + (sg.sender_office || '')), category: detectCategory(sg.subject || '', x.text.slice(0, 800)) }
+        const filled = (Object.keys(f) as (keyof F)[]).filter(k => f[k] && !(k === 'kind' && f[k] === 'Other'))
+        // Same number and date already stored?
+        let dupId: string | undefined
+        if (f.doc_no && f.doc_date) { const d2 = await supabase.from('gl_docs').select('id, doc_no').eq('doc_date', f.doc_date).is('deleted_at', null).limit(50); dupId = ((d2.data || []) as { id: string; doc_no: string }[]).find(r => r.doc_no?.replace(/\s+/g, '').toLowerCase() === f.doc_no.replace(/\s+/g, '').toLowerCase())?.id }
+        patch(it.key, { status: dupId ? 'duplicate' : 'ready', file, sha, f, filled, text: x.text, pages: x.pages, dupId, note: dupId ? 'An order with the same number and date is already in the library.' : f.subject ? '' : 'Subject could not be read — please type it.' })
+      } catch (e) { patch(it.key, { status: 'error', note: e instanceof Error ? e.message : String(e) }) }
+    }
+    busy.current = false
+  }
+  function addFiles(list: FileList | null) {
+    if (!list?.length) return
+    const add: Item[] = [...list].slice(0, 20).map((file, i) => ({ key: Date.now() + '-' + i + '-' + file.name, name: file.name || 'photo.jpg', file, status: 'waiting', f: { ...EMPTY }, filled: [], note: 'Waiting…' }))
+    setItems(xs => [...add, ...xs]); queue.current.push(...add); run()
+  }
+  async function save(it: Item) {
+    if (!session || !it.file || !it.sha) return
+    if ((it.f.subject || '').trim().length < 5) { patch(it.key, { note: 'Please enter the subject (at least 5 characters).' }); return }
+    patch(it.key, { status: 'saving', note: 'Saving…' })
+    try {
+      const ext = it.file.type === 'application/pdf' ? 'pdf' : it.file.type === 'image/png' ? 'png' : 'jpg'
+      const path = `${session.user.id}/${it.sha}.${ext}`
+      const up = await supabase.storage.from(BUCKET).upload(path, it.file, { contentType: it.file.type, upsert: false })
+      if (up.error && !/exists|Duplicate/i.test(up.error.message)) throw up.error
+      const f = it.f
+      const ins = await supabase.from('gl_docs').insert({ kind: f.kind, organisation: f.organisation || null, doc_no: f.doc_no || null, doc_date: f.doc_date || null, issued_by: f.issued_by || null, subject: f.subject.trim(), reference_nos: f.reference_nos || null, category: f.category || null,
+        extracted_text: it.text?.slice(0, 290000) || null, file_path: path, file_name: it.name, mime_type: it.file.type, size_bytes: it.file.size, sha256: it.sha, pages: it.pages ?? null }).select('id').single()
+      if (ins.error) throw ins.error
+      patch(it.key, { status: 'saved', savedId: ins.data.id, note: '' })
+    } catch (e) { patch(it.key, { status: 'ready', note: errText(e) }) }
+  }
+  const ready = items.filter(i => i.status === 'ready')
+
+  if (!session) return <div className="card p-8 text-center">Please <Link to="/login?next=/add" className="underline text-navy-700">sign in</Link> to add documents.</div>
+  return <div>
+    <h1 className="text-xl font-bold">Add G.O.s, circulars and letters</h1>
+    <p className="text-sm text-slate-600 mb-4">Pick one or many files (PDF or photos, up to 20 at a time). Details and the Telugu message are prepared automatically — check and press Save.</p>
+    <ErrorBox msg={err} />
+    <div className="card p-5 border-2 border-dashed border-navy-300 bg-white grid sm:grid-cols-2 gap-3"
+      onDragOver={e => e.preventDefault()} onDrop={e => { e.preventDefault(); addFiles(e.dataTransfer.files) }}>
+      <label className="btn-primary h-14 text-base cursor-pointer">📄 Choose PDFs / images<input type="file" multiple className="hidden" accept="application/pdf,image/*" onChange={e => { addFiles(e.target.files); e.target.value = '' }} /></label>
+      <label className="btn h-14 text-base cursor-pointer border-2 border-navy-800 text-navy-800 hover:bg-navy-50">📷 Take photo<input type="file" className="hidden" accept="image/*" capture="environment" onChange={e => { addFiles(e.target.files); e.target.value = '' }} /></label>
+      <div className="sm:col-span-2 text-xs text-slate-500">Tip: in WhatsApp, open the PDF → ⋮ → Save/Download, then choose it here. Do not add personal or confidential papers — everything here can be seen by all users.</div>
+    </div>
+    {ready.length > 1 && <div className="sticky top-16 z-20 mt-3 card p-3 flex items-center justify-between bg-emerald-50 border-emerald-200"><span className="text-sm font-semibold">{ready.length} ready to save</span><button className="btn-primary" onClick={async () => { setErr(null); for (const it of ready) await save(it) }}>Save all</button></div>}
+    <div className="space-y-4 mt-4">{items.map(it => <ItemCard key={it.key} it={it} onChange={f => patch(it.key, { f })} onSave={() => save(it)} onRemove={() => setItems(xs => xs.filter(x => x.key !== it.key))} />)}</div>
+  </div>
+}
+
+function ItemCard({ it, onChange, onSave, onRemove }: { it: Item; onChange: (f: F) => void; onSave: () => void; onRemove: () => void }) {
+  const [showText, setShowText] = useState(false)
+  const s = (k: keyof F) => (e: { target: { value: string } }) => onChange({ ...it.f, [k]: e.target.value })
+  const head = { waiting: 'bg-slate-100', reading: 'bg-sky-50', ready: 'bg-white', saving: 'bg-white', saved: 'bg-emerald-50', duplicate: 'bg-amber-50', error: 'bg-red-50' }[it.status]
+  const previewDoc: Doc = { id: it.savedId || 'new', kind: it.f.kind, doc_no: it.f.doc_no || null, doc_date: it.f.doc_date || null, issued_by: it.f.issued_by || null, organisation: it.f.organisation || null, subject: it.f.subject || '…', reference_nos: it.f.reference_nos || null, category: null, file_path: null, mime_type: null, uploader_name: null, created_at: '', uploaded_by: null }
+  return <div className={'card overflow-hidden ' + head}>
+    <div className="flex items-center gap-2 px-4 py-2 border-b border-slate-200 text-sm">
+      <span className="truncate font-semibold">📎 {it.name}</span>
+      <span className="ml-auto shrink-0 text-xs">{{ waiting: '⏳ Waiting', reading: '⏳ Reading', ready: '✓ Ready', saving: '⏳ Saving', saved: '✅ Saved', duplicate: '⚠ Already added', error: '✕ Problem' }[it.status]}</span>
+      {it.status !== 'saving' && it.status !== 'reading' && <button className="text-slate-400 hover:text-red-600 text-xs" onClick={onRemove} aria-label="Remove from list">✕</button>}
+    </div>
+    <div className="p-4">
+      {it.note && <div className={'text-sm mb-3 ' + (it.status === 'error' ? 'text-red-700' : it.status === 'duplicate' ? 'text-amber-800' : 'text-slate-600')}>{(it.status === 'reading' || it.status === 'waiting') && <span className="inline-block w-3 h-3 mr-2 border-2 border-navy-300 border-t-navy-800 rounded-full animate-spin align-middle" />}{it.note}
+        {it.dupId && <> <Link className="underline font-semibold" to={`/d/${it.dupId}`}>Open it</Link></>}</div>}
+      {it.status === 'saved' && it.savedId && <SavedBox id={it.savedId} d={previewDoc} />}
+      {(it.status === 'ready' || it.status === 'saving' || (it.status === 'duplicate' && it.f.subject)) && <>
+        {it.filled.length > 0 && <div className="text-xs text-emerald-700 mb-2">✓ {it.filled.length} details filled from the document (green). Check once.</div>}
+        <DocFields f={it.f} s={s} hl={it.filled} />
+        <details className="mt-3"><summary className="text-sm font-semibold cursor-pointer">Telugu WhatsApp message preview</summary><pre className="whitespace-pre-wrap text-sm bg-[#e7fbe0] border border-[#c7eebb] rounded-xl p-3 mt-2 font-sans">{messageTe(previewDoc, '(link after saving)')}</pre></details>
+        {it.text && <button type="button" className="text-xs underline mt-2" onClick={() => setShowText(!showText)}>{showText ? 'Hide' : 'Show'} text read from the document</button>}
+        {showText && <pre className="mt-2 max-h-48 overflow-auto text-xs whitespace-pre-wrap bg-slate-50 p-2 rounded border">{it.text?.trim()}</pre>}
+        {it.status !== 'duplicate' && <div className="flex justify-end mt-3"><button className="btn-primary" disabled={it.status === 'saving'} onClick={onSave}>{it.status === 'saving' ? 'Saving…' : 'Save to library'}</button></div>}
+      </>}
+    </div>
+  </div>
+}
+function SavedBox({ id, d }: { id: string; d: Doc }) {
+  const [c, setC] = useState(false); const msg = messageTe({ ...d, id }, docLink(id))
+  return <div className="flex flex-wrap gap-2 items-center">
+    <span className="text-sm text-emerald-800 font-semibold mr-auto">Saved. Share it now:</span>
+    <button className="btn-primary h-9" onClick={async () => { setC(await copyText(msg)); setTimeout(() => setC(false), 2000) }}>{c ? '✓ Copied' : '📋 Copy Telugu message'}</button>
+    <a className="btn h-9 bg-[#25D366] text-white" href={waLink(msg)} target="_blank" rel="noopener">WhatsApp</a>
+    <Link className="btn-ghost h-9 bg-white" to={`/d/${id}`}>Open</Link>
+  </div>
+}
