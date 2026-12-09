@@ -12,7 +12,7 @@ export async function aiMessage(id: string, regenerate = false): Promise<string>
 }
 /** Message written from the text read on the device, before the document is saved. */
 export async function aiPreview(text: string, meta: Record<string, string>): Promise<string> {
-  const { data, error } = await supabase.functions.invoke('gl-telugu-message', { body: { text: text.slice(0, 30000), meta } })
+  const { data, error } = await supabase.functions.invoke('gl-telugu-message', { body: { text: text.slice(0, 150000), meta } })
   if (error) {
     let msg = error.message
     try { const ctx = (error as { context?: Response }).context; if (ctx) { const j = await ctx.json(); msg = j.error || msg } } catch { /* keep */ }

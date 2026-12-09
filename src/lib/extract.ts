@@ -8,7 +8,7 @@ pdfjs.GlobalWorkerOptions.workerSrc = workerUrl
 export type Progress = (msg: string, pct?: number, page?: number, of?: number) => void
 export type Extracted = { text: string; pages: number; ocr: boolean }
 
-const MAX_PAGES = 4
+const MAX_PAGES = 60
 
 // The OCR engine and language data are served from this site (public/ocr), so no letter
 // content and no request leaves for any third-party server.
@@ -23,25 +23,26 @@ async function makeWorker(langs: string[], progress: Progress) {
 const latinWords = (t: string) => (t.match(/[A-Za-z]{3,}/g) || []).length
 const teluguChars = (t: string) => (t.match(/[\u0C00-\u0C7F]/g) || []).length
 
+/** One English worker for the whole document; a Telugu+English worker is started only for pages that need it. */
+class Reader {
+  private eng: Awaited<ReturnType<typeof makeWorker>> | null = null
+  private tel: Awaited<ReturnType<typeof makeWorker>> | null = null
+  constructor(private progress: Progress) {}
+  async page(c: HTMLCanvasElement): Promise<string> {
+    if (!this.eng) { this.progress('ocrLoad', 0); this.eng = await makeWorker(['eng'], () => {}) }
+    const a = (await this.eng.recognize(c)).data.text
+    if (latinWords(a) >= 25) return a
+    // Little English found: the page may be in Telugu.
+    if (!this.tel) { this.progress('ocrLoad', 0); this.tel = await makeWorker(['tel', 'eng'], () => {}) }
+    const b = (await this.tel.recognize(c)).data.text
+    return teluguChars(b) > 60 ? b : a
+  }
+  async done() { await this.eng?.terminate(); await this.tel?.terminate() }
+}
 async function ocrCanvases(canvases: HTMLCanvasElement[], progress: Progress): Promise<string> {
-  progress('ocrLoad', 0)
-  // English first (most office letters); switch to Telugu + English when the page is mainly Telugu.
-  let worker = await makeWorker(['eng'], progress)
-  const texts: string[] = []
-  try {
-    for (let i = 0; i < canvases.length; i++) {
-      progress('ocrPage', undefined, i + 1, canvases.length)
-      let { data } = await worker.recognize(canvases[i])
-      if (i === 0 && latinWords(data.text) < 25) {
-        await worker.terminate(); progress('ocrLoad', 0)
-        worker = await makeWorker(['tel', 'eng'], progress)
-        const r = await worker.recognize(canvases[i])
-        if (teluguChars(r.data.text) > 20 || latinWords(r.data.text) > latinWords(data.text)) data = r.data
-      }
-      texts.push(data.text)
-    }
-  } finally { await worker.terminate() }
-  return texts.join('\n\f\n')
+  const r = new Reader(progress); const out: string[] = []
+  try { for (let i = 0; i < canvases.length; i++) { progress('ocrPage', undefined, i + 1, canvases.length); out.push(await r.page(canvases[i])) } } finally { await r.done() }
+  return out.join('\n\f\n')
 }
 
 function imageToCanvas(file: Blob, maxSide = 2400): Promise<HTMLCanvasElement> {
@@ -66,39 +67,51 @@ export async function normaliseImage(file: File): Promise<File> {
   return new File([blob], base + '.jpg', { type: 'image/jpeg' })
 }
 
+async function pageText(pg: Awaited<ReturnType<Awaited<ReturnType<typeof pdfjs.getDocument>['promise']>['getPage']>>): Promise<string> {
+  const tc = await pg.getTextContent(); let text = ''
+  // Rebuild lines from positioned text pieces: group by baseline, order left to right, keep word gaps.
+  const items = (tc.items as { str: string; transform: number[]; width: number }[]).filter(it => it.str !== undefined)
+  const rows: { y: number; parts: { x: number; w: number; s: string }[] }[] = []
+  for (const it of items) {
+    const y = it.transform[5], x = it.transform[4]
+    let r = rows.find(r => Math.abs(r.y - y) < 3)
+    if (!r) { r = { y, parts: [] }; rows.push(r) }
+    r.parts.push({ x, w: it.width || 0, s: it.str })
+  }
+  rows.sort((a, b) => b.y - a.y)
+  for (const r of rows) {
+    r.parts.sort((a, b) => a.x - b.x); let line = '', end = -1e9
+    for (const p of r.parts) { if (line && p.x - end > 1.5 && !line.endsWith(' ') && !p.s.startsWith(' ')) line += ' '; line += p.s; end = p.x + p.w }
+    if (line.trim()) text += line.trimEnd() + '\n'
+  }
+  return text
+}
+
 export async function extractFile(file: File, progress: Progress): Promise<Extracted> {
   if (file.type === 'application/pdf' || /\.pdf$/i.test(file.name)) {
     progress('reading')
     const doc = await pdfjs.getDocument({ data: new Uint8Array(await file.arrayBuffer()) }).promise
-    const n = Math.min(doc.numPages, MAX_PAGES); let text = ''
-    for (let i = 1; i <= n; i++) {
-      const pg = await doc.getPage(i); const tc = await pg.getTextContent()
-      // Rebuild lines from positioned text pieces: group by baseline, order left to right, keep word gaps.
-      const items = (tc.items as { str: string; transform: number[]; width: number }[]).filter(it => it.str !== undefined)
-      const rows: { y: number; parts: { x: number; w: number; s: string }[] }[] = []
-      for (const it of items) {
-        const y = it.transform[5], x = it.transform[4]
-        let r = rows.find(r => Math.abs(r.y - y) < 3)
-        if (!r) { r = { y, parts: [] }; rows.push(r) }
-        r.parts.push({ x, w: it.width || 0, s: it.str })
+    const n = Math.min(doc.numPages, MAX_PAGES)
+    const pages: string[] = []; let ocrUsed = false
+    const reader = new Reader(progress)
+    try {
+      for (let i = 1; i <= n; i++) {
+        progress('ocrPage', undefined, i, n)
+        const pg = await doc.getPage(i)
+        let text = await pageText(pg)
+        // A page with little real text (a scan, or only a header stamp) is read from its image.
+        if ((text.match(/[A-Za-z]{3,}/g) || []).length < 30 && (text.match(/[\u0C00-\u0C7F]/g) || []).length < 60) {
+          const vp = pg.getViewport({ scale: 2.5 })
+          const c = document.createElement('canvas'); c.width = vp.width; c.height = vp.height
+          await pg.render({ canvasContext: c.getContext('2d')!, viewport: vp }).promise
+          const o = await reader.page(c); c.width = c.height = 0
+          if (o.replace(/\s/g, '').length > text.replace(/\s/g, '').length) { text = o; ocrUsed = true }
+        }
+        pages.push(text)
       }
-      rows.sort((a, b) => b.y - a.y)
-      for (const r of rows) {
-        r.parts.sort((a, b) => a.x - b.x); let line = '', end = -1e9
-        for (const p of r.parts) { if (line && p.x - end > 1.5 && !line.endsWith(' ') && !p.s.startsWith(' ')) line += ' '; line += p.s; end = p.x + p.w }
-        if (line.trim()) text += line.trimEnd() + '\n'
-      }
-      text += '\f\n'
-    }
-    if ((text.match(/[A-Za-z]{3,}/g) || []).length >= 40 || (text.match(/[\u0C00-\u0C7F]/g) || []).length > 80) return { text, pages: doc.numPages, ocr: false }
-    // Scanned PDF: render pages and recognise them.
-    const canvases: HTMLCanvasElement[] = []
-    for (let i = 1; i <= n; i++) {
-      const pg = await doc.getPage(i); const vp = pg.getViewport({ scale: 3 })
-      const c = document.createElement('canvas'); c.width = vp.width; c.height = vp.height
-      await pg.render({ canvasContext: c.getContext('2d')!, viewport: vp }).promise; canvases.push(c)
-    }
-    return { text: await ocrCanvases(canvases, progress), pages: doc.numPages, ocr: true }
+    } finally { await reader.done() }
+    const note = doc.numPages > n ? `\n\f\n[Only the first ${n} of ${doc.numPages} pages were read.]` : ''
+    return { text: pages.join('\n\f\n') + note, pages: doc.numPages, ocr: ocrUsed }
   }
   progress('reading')
   const c = await imageToCanvas(file)

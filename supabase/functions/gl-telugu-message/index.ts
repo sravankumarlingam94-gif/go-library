@@ -47,6 +47,8 @@ Rules:
 - Then: organisation, document number (exactly as written), date, then *విషయం:* in Telugu.
 - Then cover ALL the substance: background, decisions/orders, every list (names, holidays, dates, places, amounts), conditions, deadlines, who must do what. Use short lines, numbered emoji lists (1️⃣ 2️⃣ … 🔟 1️⃣1️⃣) and section dividers (━━━━━━━━━━━━━━).
 - Keep every number, date, name, place, G.O./memo number, amount and percentage EXACTLY as in the document. Names of people and places stay in English letters. Do not invent anything that is not in the document. If something is unclear in the text, leave it out rather than guess.
+- The headline and the message must state the document's FINAL decision or conclusion exactly as written. For reports, committee findings and proposals, read the conclusion / recommendation section (usually near the end) and say clearly whether the committee recommends it or is NOT in favour; never present an in-principle approval, a proposal, the arguments "for", or an executive-summary point as the final outcome. If the conclusion is not in the text, say that the decision is with the Government / competent authority and do not guess.
+- For long documents (reports, annexures with many tables) give the key figures and the conclusion, not every table row.
 - Leave out employee ID numbers, phone numbers and addresses of individuals, and the "To" / "Copy to" distribution lists.
 - Mention who signed/issued it (name and designation) near the end.
 - End with one warm closing line only if the news is positive for employees (wishes/congratulations); for neutral or strict orders end with "📲 _ఈ సమాచారాన్ని సంబంధిత మిత్రులకు షేర్ చేయండి._".
@@ -126,7 +128,7 @@ Deno.serve(async (req) => {
       if ((u0?.n || 0) >= DAILY_LIMIT) return json({ error: 'Daily limit reached for your account. Please try tomorrow.' }, 429)
       await admin.from('gl_ai_usage').upsert({ user_id: uid, day: day0, n: (u0?.n || 0) + 1 })
       const meta = typeof body.meta === 'object' && body.meta ? body.meta : {}
-      let m0 = await gemini(key0, prompt(meta, String(body.text).slice(0, 30000)))
+      let m0 = await gemini(key0, prompt(meta, String(body.text).slice(0, 150000)))
       m0 = m0.replace(/^```[a-z]*\s*/i, '').replace(/```\s*$/, '').trim().slice(0, 60000)
       return json({ message: m0 })
     }
@@ -146,7 +148,7 @@ Deno.serve(async (req) => {
     if ((usage?.n || 0) >= DAILY_LIMIT) return json({ error: 'Daily limit reached for your account. Please try tomorrow.' }, 429)
     await admin.from('gl_ai_usage').upsert({ user_id: uid, day, n: (usage?.n || 0) + 1 })
 
-    const text = String(d.extracted_text || '').slice(0, 30000)
+    const text = String(d.extracted_text || '').slice(0, 150000)
     let msg = await gemini(key, prompt(d, text))
     msg = msg.replace(/^```[a-z]*\s*/i, '').replace(/```\s*$/, '').trim().slice(0, 60000)
     await admin.from('gl_docs').update({ wa_te: msg, wa_te_at: new Date().toISOString() }).eq('id', id)
