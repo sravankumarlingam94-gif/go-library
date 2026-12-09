@@ -4,14 +4,14 @@ import { supabase, errText, BUCKET } from '../lib/supabase'
 import { useAuth } from '../lib/auth'
 import { detectKind, detectOrg, detectCategory } from '../lib/meta'
 import { messageTe, messageTeFull, type Doc } from '../lib/telugu'
-import { withLink, aiPreview } from '../lib/ai'
+import { withLink, aiPreview, FOOTER } from '../lib/ai'
 import { DocFields, docLink } from './DocView'
 import { ErrorBox, copyText, shareText } from '../ui'
 
 type F = { kind: string; organisation: string; doc_no: string; doc_date: string; issued_by: string; subject: string; reference_nos: string; category: string }
 type Item = {
   key: string; name: string; file?: File; status: 'waiting' | 'reading' | 'ready' | 'saving' | 'saved' | 'duplicate' | 'error'
-  note?: string; f: F; filled: string[]; te?: { s: string; b: string }; teState?: string; ai?: string; aiState?: string; text?: string; pages?: number; sha?: string; savedId?: string; dupId?: string
+  note?: string; f: F; filled: string[]; te?: { s: string; b: string }; teState?: string; ai?: string; aiState?: string; aiWarn?: string[]; text?: string; pages?: number; sha?: string; savedId?: string; dupId?: string
 }
 const EMPTY: F = { kind: 'Other', organisation: '', doc_no: '', doc_date: '', issued_by: '', subject: '', reference_nos: '', category: '' }
 
@@ -52,9 +52,9 @@ export default function Add() {
     busy.current = false
   }
   function writeMsg(key: string, text: string, f: F) {
-    patch(key, { aiState: 'Writing the Telugu WhatsApp message from the whole letter… (10–30 seconds)', ai: undefined })
+    patch(key, { aiState: 'Writing and checking the Telugu WhatsApp message against the letter… (up to 1 minute)', ai: undefined, aiWarn: [] })
     aiPreview(text, { kind: f.kind, doc_no: f.doc_no, doc_date: f.doc_date, organisation: f.organisation, issued_by: f.issued_by, subject: f.subject, reference_nos: f.reference_nos })
-      .then(m => patch(key, { ai: m, aiState: '' }))
+      .then(r => patch(key, { ai: r.message, aiWarn: r.warnings, aiState: '' }))
       .catch(e => { const m = e instanceof Error ? e.message : String(e); patch(key, { aiState: m === 'not_configured' ? 'The message writer is not set up yet.' : 'Could not write the message: ' + m }) })
   }
   function addFiles(list: FileList | null) {
@@ -77,7 +77,7 @@ export default function Add() {
       if (ins.error) throw ins.error
       patch(it.key, { status: 'saved', savedId: ins.data.id, note: '', teState: 'Preparing the full Telugu message…' })
       // Written WhatsApp message (server); falls back to the translation below if the writer is unavailable.
-      if (!it.ai) import('../lib/ai').then(A => A.aiMessage(ins.data.id).then(m => patch(it.key, { ai: m, teState: '' })).catch(() => {}))
+      if (!it.ai) import('../lib/ai').then(A => A.aiMessage(ins.data.id).then(r => patch(it.key, { ai: r.message, aiWarn: r.warnings, teState: '' })).catch(() => {}))
       // Translate the whole letter now and store it, so every reader gets it instantly.
       import('../lib/body').then(async B => {
         try {
@@ -128,8 +128,10 @@ function ItemCard({ it, onChange, onSave, onRemove, onRewrite }: { it: Item; onC
         <div className="mt-4 rounded-xl border border-[#c7eebb] bg-[#f3fdef] p-3">
           <div className="flex items-center gap-2 mb-2"><span className="font-bold text-sm">✨ Telugu WhatsApp message</span>{it.ai && <button type="button" className="ml-auto text-xs underline" onClick={onRewrite}>↻ Write again</button>}</div>
           {it.aiState && <div className={'text-sm ' + (it.aiState.startsWith('Writing') ? 'text-navy-700 animate-pulse' : 'text-amber-800')}>{it.aiState.startsWith('Writing') ? '⏳ ' : ''}{it.aiState} {!it.aiState.startsWith('Writing') && <button type="button" className="underline ml-1" onClick={onRewrite}>Try again</button>}</div>}
+          {it.ai && !!it.aiWarn?.length && <div className="rounded-lg bg-amber-50 border border-amber-300 text-amber-900 text-sm p-2 mb-2"><b>⚠ Check these points against the letter before sharing:</b><ul className="list-disc ml-5 mt-1">{it.aiWarn.map((w, i) => <li key={i}>{w}</li>)}</ul></div>}
+          {it.ai && !it.aiWarn?.length && <div className="text-xs text-emerald-800 mb-2">✓ Checked against the letter — no mismatch found. Still read it once before sharing.</div>}
           {it.ai && <><pre className="whitespace-pre-wrap text-sm bg-[#e7fbe0] border border-[#c7eebb] rounded-xl p-3 font-sans max-h-[60vh] overflow-auto">{it.ai}</pre>
-            <div className="flex gap-2 mt-2"><button type="button" className="btn-primary h-9" onClick={async () => { setC(await copyText(it.ai!)); setTimeout(() => setC(false), 2000) }}>{c ? '✓ Copied' : '📋 Copy'}</button><button type="button" className="btn h-9 bg-[#25D366] text-white" onClick={() => shareText(it.ai!)}>WhatsApp</button><span className="text-[11px] text-slate-500 self-center">Save to add the library link to the message.</span></div></>}
+            <div className="flex gap-2 mt-2"><button type="button" className="btn-primary h-9" onClick={async () => { setC(await copyText(it.ai! + '\n\n' + FOOTER)); setTimeout(() => setC(false), 2000) }}>{c ? '✓ Copied' : '📋 Copy'}</button><button type="button" className="btn h-9 bg-[#25D366] text-white" onClick={() => shareText(it.ai! + '\n\n' + FOOTER)}>WhatsApp</button><span className="text-[11px] text-slate-500 self-center">Save to add the library link to the message.</span></div></>}
           {!it.ai && !it.aiState && <pre className="whitespace-pre-wrap text-sm font-sans text-slate-600">{messageTe(previewDoc, '(link after saving)')}</pre>}
         </div>
         {it.text && <button type="button" className="text-xs underline mt-2" onClick={() => setShowText(!showText)}>{showText ? 'Hide' : 'Show'} text read from the document</button>}

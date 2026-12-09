@@ -24,7 +24,7 @@ const core = (no: string | null) => { const m = no?.match(/No\.?\s*([0-9]{1,6}(?
 export default function DocView() {
   const { id } = useParams(); const nav = useNavigate(); const { session, isMod } = useAuth()
   const [d, setD] = useState<Doc | null | undefined>(undefined); const [err, setErr] = useState<string | null>(null)
-  const [lang, setLang] = useState<'ai' | 'full' | 'te' | 'en'>('ai'); const [ai, setAi] = useState<string | null>(null); const [aiState, setAiState] = useState<string | null>(null); const [tr, setTr] = useState<{ s: string; b: string } | null>(null); const [trState, setTrState] = useState<string | null>(null); const [copied, setCopied] = useState(false); const [edit, setEdit] = useState(false)
+  const [lang, setLang] = useState<'ai' | 'full' | 'te' | 'en'>('ai'); const [ai, setAi] = useState<string | null>(null); const [aiWarn, setAiWarn] = useState<string[]>([]); const [aiState, setAiState] = useState<string | null>(null); const [tr, setTr] = useState<{ s: string; b: string } | null>(null); const [trState, setTrState] = useState<string | null>(null); const [copied, setCopied] = useState(false); const [edit, setEdit] = useState(false)
   const [related, setRelated] = useState<Doc[]>([]); const [citedBy, setCitedBy] = useState<Doc[]>([])
   async function load() {
     const r = await supabase.from('gl_docs').select(FULL).eq('id', id!).maybeSingle()
@@ -35,8 +35,8 @@ export default function DocView() {
   async function runAi(regen = false) {
     if (!d) return
     if (!session) { setAiState('signin'); return }
-    setAiState('Writing the Telugu WhatsApp message… (10–30 seconds)')
-    try { setAi(await aiMessage(d.id, regen)); setAiState(null) }
+    setAiState('Writing and checking the Telugu WhatsApp message… (up to 1 minute)')
+    try { const r = await aiMessage(d.id, regen); setAi(r.message); setAiWarn(r.warnings); setAiState(null) }
     catch (e) { const m = e instanceof Error ? e.message : String(e); setAiState(m === 'not_configured' ? 'notcfg' : 'err:' + m) }
   }
   useEffect(() => {
@@ -112,6 +112,7 @@ export default function DocView() {
         {lang === 'ai' && aiState && <div className={'text-sm mb-2 ' + (aiState.startsWith('Writing') ? 'text-navy-700 animate-pulse' : 'text-amber-800')}>
           {aiState.startsWith('Writing') ? '⏳ ' + aiState : aiState === 'signin' ? <>The full Telugu message is prepared once by a signed-in user. <Link className="underline" to={`/login?next=/d/${d.id}`}>Sign in</Link> or see “అనువాదం”.</> : aiState === 'notcfg' ? 'The message writer is being set up. Meanwhile use “అనువాదం” (full translation).' : <>Could not prepare the message: {aiState.slice(4)} <button className="underline ml-1" onClick={() => runAi()}>Try again</button></>}
         </div>}
+        {lang === 'ai' && ai && aiWarn.length > 0 && <div className="rounded-lg bg-amber-50 border border-amber-300 text-amber-900 text-sm p-2 mb-2"><b>⚠ Check these points against the original before sharing:</b><ul className="list-disc ml-5 mt-1">{aiWarn.map((w, i) => <li key={i}>{w}</li>)}</ul></div>}
         {lang === 'full' && trState && <div className="text-sm text-navy-700 mb-2 animate-pulse">⏳ {trState}</div>}
         {lang === 'full' && !trState && !tr && <div className="text-xs text-amber-700 mb-2">Full Telugu text is not available right now; showing the short message.</div>}
         {msg && <pre className="whitespace-pre-wrap text-sm bg-[#e7fbe0] border border-[#c7eebb] rounded-xl p-3 max-h-[60vh] overflow-auto font-sans">{msg}</pre>}

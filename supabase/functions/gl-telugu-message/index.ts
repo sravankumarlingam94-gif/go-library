@@ -84,14 +84,14 @@ async function flashModels(key: string): Promise<string[]> {
     return names
   } catch { return [] }
 }
-async function gemini(key: string, p: string): Promise<string> {
+async function gemini(key: string, p: string, asJson = false): Promise<string> {
   const listed = await flashModels(key)
   const models = [...new Set([Deno.env.get('GEMINI_MODEL'), ...listed, 'gemini-3.8-flash', 'gemini-flash-latest', 'gemini-2.5-flash'].filter(Boolean) as string[])]
   let last = ''
   for (const m of models) {
     const r = await fetch(`https://generativelanguage.googleapis.com/v1beta/models/${m}:generateContent?key=${encodeURIComponent(key)}`, {
       method: 'POST', headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ contents: [{ role: 'user', parts: [{ text: p }] }], generationConfig: { temperature: 0.5, maxOutputTokens: 16384, ...(/-2\.5-/.test(m) ? { thinkingConfig: { thinkingBudget: 0 } } : {}) } }),
+      body: JSON.stringify({ contents: [{ role: 'user', parts: [{ text: p }] }], generationConfig: { temperature: asJson ? 0 : 0.5, maxOutputTokens: 16384, ...(asJson ? { responseMimeType: 'application/json' } : {}), ...(/-2\.5-/.test(m) ? { thinkingConfig: { thinkingBudget: 0 } } : {}) } }),
     })
     const j = await r.json().catch(() => ({}))
     if (r.ok) {
@@ -106,6 +106,47 @@ async function gemini(key: string, p: string): Promise<string> {
     if (r.status === 400 || r.status === 403) throw new Error('key: ' + last)
   }
   throw new Error(last || 'no model available')
+}
+
+// Second reading: compare the message with the document and list every factual problem.
+async function review(key: string, doc: string, msg: string): Promise<string[]> {
+  const q = '"""'
+  const p = `You are checking a Telugu WhatsApp message written from an official document. Compare the MESSAGE with the DOCUMENT very strictly.
+List every problem: a number, amount, percentage, date, name, place or document number that is wrong or not in the document; a decision or conclusion stated wrongly (for example saying something was approved/recommended when the document says it was not, or presenting a proposal as final); anything added that the document does not say; an important point of the document that is missing.
+Reply only with JSON: {"ok": true|false, "issues": ["short description in English", ...]}. If there are no problems, reply {"ok": true, "issues": []}.
+
+DOCUMENT:
+${q}
+${doc}
+${q}
+
+MESSAGE:
+${q}
+${msg}
+${q}`
+  try { const j = JSON.parse(await gemini(key, p, true)); return j.ok ? [] : (Array.isArray(j.issues) ? j.issues.map(String).slice(0, 12) : []) } catch { return [] }
+}
+// Every number of 3+ digits in the message must appear in the document.
+function numberCheck(doc: string, msg: string): string[] {
+  const norm = (x: string) => x.replace(/(?<=\d),(?=\d)/g, '')
+  const d = norm(doc).replace(/\s+/g, ' ')
+  const out: string[] = []
+  for (const m of norm(msg).matchAll(/\d[\d./-]*\d|\d{3,}/g)) {
+    const n = m[0].replace(/[./-]+$/, '')
+    if (n.replace(/\D/g, '').length < 3) continue
+    if (!d.includes(n) && !d.includes(n.replace(/\./g, '-')) && !d.includes(n.replace(/-/g, '.'))) out.push(`"${m[0]}" is not found in the document — please check it.`)
+  }
+  return [...new Set(out)].slice(0, 10)
+}
+async function write(key: string, meta: Record<string, unknown>, text: string): Promise<{ message: string; warnings: string[] }> {
+  const clean = (m: string) => m.replace(/^```[a-z]*\s*/i, '').replace(/```\s*$/, '').trim().slice(0, 60000)
+  let msg = clean(await gemini(key, prompt(meta, text)))
+  let issues = await review(key, text, msg)
+  if (issues.length) {
+    msg = clean(await gemini(key, prompt(meta, text) + `\n\nA reviewer found these problems in an earlier draft. Write the message again and make sure none of them remain:\n- ${issues.join('\n- ')}`))
+    issues = await review(key, text, msg)
+  }
+  return { message: msg, warnings: [...issues, ...numberCheck(text, msg)] }
 }
 
 Deno.serve(async (req) => {
@@ -128,9 +169,8 @@ Deno.serve(async (req) => {
       if ((u0?.n || 0) >= DAILY_LIMIT) return json({ error: 'Daily limit reached for your account. Please try tomorrow.' }, 429)
       await admin.from('gl_ai_usage').upsert({ user_id: uid, day: day0, n: (u0?.n || 0) + 1 })
       const meta = typeof body.meta === 'object' && body.meta ? body.meta : {}
-      let m0 = await gemini(key0, prompt(meta, String(body.text).slice(0, 150000)))
-      m0 = m0.replace(/^```[a-z]*\s*/i, '').replace(/```\s*$/, '').trim().slice(0, 60000)
-      return json({ message: m0 })
+      const r0 = await write(key0, meta, String(body.text).slice(0, 150000))
+      return json(r0)
     }
     if (typeof id !== 'string') return json({ error: 'Missing document.' }, 400)
     const { data: d } = await admin.from('gl_docs').select('id, kind, doc_no, doc_date, organisation, issued_by, subject, reference_nos, extracted_text, wa_te, uploaded_by').eq('id', id).is('deleted_at', null).maybeSingle()
@@ -149,10 +189,9 @@ Deno.serve(async (req) => {
     await admin.from('gl_ai_usage').upsert({ user_id: uid, day, n: (usage?.n || 0) + 1 })
 
     const text = String(d.extracted_text || '').slice(0, 150000)
-    let msg = await gemini(key, prompt(d, text))
-    msg = msg.replace(/^```[a-z]*\s*/i, '').replace(/```\s*$/, '').trim().slice(0, 60000)
-    await admin.from('gl_docs').update({ wa_te: msg, wa_te_at: new Date().toISOString() }).eq('id', id)
-    return json({ message: msg })
+    const r1 = await write(key, d, text)
+    await admin.from('gl_docs').update({ wa_te: r1.message, wa_te_at: new Date().toISOString() }).eq('id', id)
+    return json(r1)
   } catch (e) {
     const m = e instanceof Error ? e.message : String(e)
     if (m === 'busy') return json({ error: 'The message service is busy. Please try again in a minute.' }, 429)
