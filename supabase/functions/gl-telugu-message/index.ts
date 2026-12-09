@@ -99,7 +99,20 @@ Deno.serve(async (req) => {
     const uid = u?.user?.id
     if (!uid) return json({ error: 'Please sign in.' }, 401)
 
-    const { id, regenerate } = await req.json().catch(() => ({}))
+    const body = await req.json().catch(() => ({}))
+    const { id, regenerate } = body
+    // Preview before saving: the app sends the text it read and the details it found.
+    if (typeof id !== 'string' && typeof body.text === 'string') {
+      const key0 = Deno.env.get('GEMINI_API_KEY'); if (!key0) return json({ error: 'not_configured' }, 503)
+      const day0 = new Date(Date.now() + 5.5 * 3600e3).toISOString().slice(0, 10)
+      const { data: u0 } = await admin.from('gl_ai_usage').select('n').eq('user_id', uid).eq('day', day0).maybeSingle()
+      if ((u0?.n || 0) >= DAILY_LIMIT) return json({ error: 'Daily limit reached for your account. Please try tomorrow.' }, 429)
+      await admin.from('gl_ai_usage').upsert({ user_id: uid, day: day0, n: (u0?.n || 0) + 1 })
+      const meta = typeof body.meta === 'object' && body.meta ? body.meta : {}
+      let m0 = await gemini(key0, prompt(meta, String(body.text).slice(0, 30000)))
+      m0 = m0.replace(/^```[a-z]*\s*/i, '').replace(/```\s*$/, '').trim().slice(0, 60000)
+      return json({ message: m0 })
+    }
     if (typeof id !== 'string') return json({ error: 'Missing document.' }, 400)
     const { data: d } = await admin.from('gl_docs').select('id, kind, doc_no, doc_date, organisation, issued_by, subject, reference_nos, extracted_text, wa_te, uploaded_by').eq('id', id).is('deleted_at', null).maybeSingle()
     if (!d) return json({ error: 'Document not found.' }, 404)

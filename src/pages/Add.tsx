@@ -4,14 +4,14 @@ import { supabase, errText, BUCKET } from '../lib/supabase'
 import { useAuth } from '../lib/auth'
 import { detectKind, detectOrg, detectCategory } from '../lib/meta'
 import { messageTe, messageTeFull, type Doc } from '../lib/telugu'
-import { withLink } from '../lib/ai'
+import { withLink, aiPreview } from '../lib/ai'
 import { DocFields, docLink } from './DocView'
 import { ErrorBox, copyText, shareText } from '../ui'
 
 type F = { kind: string; organisation: string; doc_no: string; doc_date: string; issued_by: string; subject: string; reference_nos: string; category: string }
 type Item = {
   key: string; name: string; file?: File; status: 'waiting' | 'reading' | 'ready' | 'saving' | 'saved' | 'duplicate' | 'error'
-  note?: string; f: F; filled: string[]; te?: { s: string; b: string }; teState?: string; ai?: string; text?: string; pages?: number; sha?: string; savedId?: string; dupId?: string
+  note?: string; f: F; filled: string[]; te?: { s: string; b: string }; teState?: string; ai?: string; aiState?: string; text?: string; pages?: number; sha?: string; savedId?: string; dupId?: string
 }
 const EMPTY: F = { kind: 'Other', organisation: '', doc_no: '', doc_date: '', issued_by: '', subject: '', reference_nos: '', category: '' }
 
@@ -46,9 +46,16 @@ export default function Add() {
         let dupId: string | undefined
         if (f.doc_no && f.doc_date) { const d2 = await supabase.from('gl_docs').select('id, doc_no').eq('doc_date', f.doc_date).is('deleted_at', null).limit(50); dupId = ((d2.data || []) as { id: string; doc_no: string }[]).find(r => r.doc_no?.replace(/\s+/g, '').toLowerCase() === f.doc_no.replace(/\s+/g, '').toLowerCase())?.id }
         patch(it.key, { status: dupId ? 'duplicate' : 'ready', file, sha, f, filled, text: x.text, pages: x.pages, dupId, note: dupId ? 'An order with the same number and date is already in the library.' : f.subject ? '' : 'Subject could not be read — please type it.' })
+        if (!dupId) writeMsg(it.key, x.text, f)
       } catch (e) { patch(it.key, { status: 'error', note: e instanceof Error ? e.message : String(e) }) }
     }
     busy.current = false
+  }
+  function writeMsg(key: string, text: string, f: F) {
+    patch(key, { aiState: 'Writing the Telugu WhatsApp message from the whole letter… (10–30 seconds)', ai: undefined })
+    aiPreview(text, { kind: f.kind, doc_no: f.doc_no, doc_date: f.doc_date, organisation: f.organisation, issued_by: f.issued_by, subject: f.subject, reference_nos: f.reference_nos })
+      .then(m => patch(key, { ai: m, aiState: '' }))
+      .catch(e => { const m = e instanceof Error ? e.message : String(e); patch(key, { aiState: m === 'not_configured' ? 'The message writer is not set up yet.' : 'Could not write the message: ' + m }) })
   }
   function addFiles(list: FileList | null) {
     if (!list?.length) return
@@ -66,11 +73,11 @@ export default function Add() {
       if (up.error && !/exists|Duplicate/i.test(up.error.message)) throw up.error
       const f = it.f
       const ins = await supabase.from('gl_docs').insert({ kind: f.kind, organisation: f.organisation || null, doc_no: f.doc_no || null, doc_date: f.doc_date || null, issued_by: f.issued_by || null, subject: f.subject.trim(), reference_nos: f.reference_nos || null, category: f.category || null,
-        extracted_text: it.text?.slice(0, 290000) || null, file_path: path, file_name: it.name, mime_type: it.file.type, size_bytes: it.file.size, sha256: it.sha, pages: it.pages ?? null }).select('id').single()
+        extracted_text: it.text?.slice(0, 290000) || null, wa_te: it.ai || null, file_path: path, file_name: it.name, mime_type: it.file.type, size_bytes: it.file.size, sha256: it.sha, pages: it.pages ?? null }).select('id').single()
       if (ins.error) throw ins.error
       patch(it.key, { status: 'saved', savedId: ins.data.id, note: '', teState: 'Preparing the full Telugu message…' })
       // Written WhatsApp message (server); falls back to the translation below if the writer is unavailable.
-      import('../lib/ai').then(A => A.aiMessage(ins.data.id).then(m => patch(it.key, { ai: m, teState: '' })).catch(() => {}))
+      if (!it.ai) import('../lib/ai').then(A => A.aiMessage(ins.data.id).then(m => patch(it.key, { ai: m, teState: '' })).catch(() => {}))
       // Translate the whole letter now and store it, so every reader gets it instantly.
       import('../lib/body').then(async B => {
         try {
@@ -96,12 +103,12 @@ export default function Add() {
       <div className="sm:col-span-2 text-xs text-slate-500">Tip: in WhatsApp, open the PDF → ⋮ → Save/Download, then choose it here. Do not add personal or confidential papers — everything here can be seen by all users.</div>
     </div>
     {ready.length > 1 && <div className="sticky top-16 z-20 mt-3 card p-3 flex items-center justify-between bg-emerald-50 border-emerald-200"><span className="text-sm font-semibold">{ready.length} ready to save</span><button className="btn-primary" onClick={async () => { setErr(null); for (const it of ready) await save(it) }}>Save all</button></div>}
-    <div className="space-y-4 mt-4">{items.map(it => <ItemCard key={it.key} it={it} onChange={f => patch(it.key, { f })} onSave={() => save(it)} onRemove={() => setItems(xs => xs.filter(x => x.key !== it.key))} />)}</div>
+    <div className="space-y-4 mt-4">{items.map(it => <ItemCard key={it.key} it={it} onChange={f => patch(it.key, { f })} onSave={() => save(it)} onRemove={() => setItems(xs => xs.filter(x => x.key !== it.key))} onRewrite={() => it.text && writeMsg(it.key, it.text, it.f)} />)}</div>
   </div>
 }
 
-function ItemCard({ it, onChange, onSave, onRemove }: { it: Item; onChange: (f: F) => void; onSave: () => void; onRemove: () => void }) {
-  const [showText, setShowText] = useState(false)
+function ItemCard({ it, onChange, onSave, onRemove, onRewrite }: { it: Item; onChange: (f: F) => void; onSave: () => void; onRemove: () => void; onRewrite: () => void }) {
+  const [showText, setShowText] = useState(false); const [c, setC] = useState(false)
   const s = (k: keyof F) => (e: { target: { value: string } }) => onChange({ ...it.f, [k]: e.target.value })
   const head = { waiting: 'bg-slate-100', reading: 'bg-sky-50', ready: 'bg-white', saving: 'bg-white', saved: 'bg-emerald-50', duplicate: 'bg-amber-50', error: 'bg-red-50' }[it.status]
   const previewDoc: Doc = { id: it.savedId || 'new', kind: it.f.kind, doc_no: it.f.doc_no || null, doc_date: it.f.doc_date || null, issued_by: it.f.issued_by || null, organisation: it.f.organisation || null, subject: it.f.subject || '…', reference_nos: it.f.reference_nos || null, category: null, file_path: null, mime_type: null, uploader_name: null, created_at: '', uploaded_by: null }
@@ -118,7 +125,13 @@ function ItemCard({ it, onChange, onSave, onRemove }: { it: Item; onChange: (f: 
       {(it.status === 'ready' || it.status === 'saving' || (it.status === 'duplicate' && it.f.subject)) && <>
         {it.filled.length > 0 && <div className="text-xs text-emerald-700 mb-2">✓ {it.filled.length} details filled from the document (green). Check once.</div>}
         <DocFields f={it.f} s={s} hl={it.filled} />
-        <details className="mt-3"><summary className="text-sm font-semibold cursor-pointer">Short Telugu preview (the full letter is translated after you save)</summary><pre className="whitespace-pre-wrap text-sm bg-[#e7fbe0] border border-[#c7eebb] rounded-xl p-3 mt-2 font-sans">{messageTe(previewDoc, '(link after saving)')}</pre></details>
+        <div className="mt-4 rounded-xl border border-[#c7eebb] bg-[#f3fdef] p-3">
+          <div className="flex items-center gap-2 mb-2"><span className="font-bold text-sm">✨ Telugu WhatsApp message</span>{it.ai && <button type="button" className="ml-auto text-xs underline" onClick={onRewrite}>↻ Write again</button>}</div>
+          {it.aiState && <div className={'text-sm ' + (it.aiState.startsWith('Writing') ? 'text-navy-700 animate-pulse' : 'text-amber-800')}>{it.aiState.startsWith('Writing') ? '⏳ ' : ''}{it.aiState} {!it.aiState.startsWith('Writing') && <button type="button" className="underline ml-1" onClick={onRewrite}>Try again</button>}</div>}
+          {it.ai && <><pre className="whitespace-pre-wrap text-sm bg-[#e7fbe0] border border-[#c7eebb] rounded-xl p-3 font-sans max-h-[60vh] overflow-auto">{it.ai}</pre>
+            <div className="flex gap-2 mt-2"><button type="button" className="btn-primary h-9" onClick={async () => { setC(await copyText(it.ai!)); setTimeout(() => setC(false), 2000) }}>{c ? '✓ Copied' : '📋 Copy'}</button><button type="button" className="btn h-9 bg-[#25D366] text-white" onClick={() => shareText(it.ai!)}>WhatsApp</button><span className="text-[11px] text-slate-500 self-center">Save to add the library link to the message.</span></div></>}
+          {!it.ai && !it.aiState && <pre className="whitespace-pre-wrap text-sm font-sans text-slate-600">{messageTe(previewDoc, '(link after saving)')}</pre>}
+        </div>
         {it.text && <button type="button" className="text-xs underline mt-2" onClick={() => setShowText(!showText)}>{showText ? 'Hide' : 'Show'} text read from the document</button>}
         {showText && <pre className="mt-2 max-h-48 overflow-auto text-xs whitespace-pre-wrap bg-slate-50 p-2 rounded border">{it.text?.trim()}</pre>}
         {it.status !== 'duplicate' && <div className="flex justify-end mt-3"><button className="btn-primary" disabled={it.status === 'saving'} onClick={onSave}>{it.status === 'saving' ? 'Saving…' : 'Save to library'}</button></div>}
