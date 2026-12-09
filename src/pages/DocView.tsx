@@ -2,11 +2,13 @@ import { useEffect, useState } from 'react'
 import { Link, useNavigate, useParams } from 'react-router-dom'
 import { supabase, errText, fileUrl } from '../lib/supabase'
 import { useAuth } from '../lib/auth'
-import { messageTe, messageEn, toTelugu, fmtD, KIND_EN, type Doc } from '../lib/telugu'
+import { messageTe, messageEn, messageTeFull, toTelugu, fmtD, KIND_EN, type Doc } from '../lib/telugu'
+import { extractBody, translateTe } from '../lib/body'
 import { KINDS, ORGS, CATEGORIES } from '../lib/meta'
-import { KindBadge, Spinner, ErrorBox, copyText, waLink } from '../ui'
+import { KindBadge, Spinner, ErrorBox, copyText, shareText } from '../ui'
 
 const COLS = 'id, kind, doc_no, doc_date, issued_by, organisation, subject, reference_nos, category, file_path, mime_type, uploader_name, created_at, uploaded_by, pages'
+const FULL = COLS + ', extracted_text, subject_te, body_te'
 export const docLink = (id: string) => `${location.origin}${location.pathname}#/d/${id}`
 
 /** Pulls the number part of each reference ("225/JS(Per.)/2026") so related orders already in the library can be linked. */
@@ -21,14 +23,31 @@ const core = (no: string | null) => { const m = no?.match(/No\.?\s*([0-9]{1,6}(?
 export default function DocView() {
   const { id } = useParams(); const nav = useNavigate(); const { session, isMod } = useAuth()
   const [d, setD] = useState<Doc | null | undefined>(undefined); const [err, setErr] = useState<string | null>(null)
-  const [lang, setLang] = useState<'te' | 'en'>('te'); const [copied, setCopied] = useState(false); const [edit, setEdit] = useState(false)
+  const [lang, setLang] = useState<'full' | 'te' | 'en'>('full'); const [tr, setTr] = useState<{ s: string; b: string } | null>(null); const [trState, setTrState] = useState<string | null>(null); const [copied, setCopied] = useState(false); const [edit, setEdit] = useState(false)
   const [related, setRelated] = useState<Doc[]>([]); const [citedBy, setCitedBy] = useState<Doc[]>([])
   async function load() {
-    const r = await supabase.from('gl_docs').select(COLS).eq('id', id!).maybeSingle()
+    const r = await supabase.from('gl_docs').select(FULL).eq('id', id!).maybeSingle()
     if (r.error) { setErr(errText(r.error)); setD(null); return }
     setD(r.data as Doc | null)
   }
   useEffect(() => { setD(undefined); load() }, [id]) // eslint-disable-line react-hooks/exhaustive-deps
+  useEffect(() => {
+    if (!d) return
+    if (d.body_te || d.subject_te) { setTr({ s: d.subject_te || '', b: d.body_te || '' }); setTrState(null); return }
+    let live = true
+    ;(async () => {
+      try {
+        setTrState('Preparing the full Telugu text…')
+        const body = extractBody(d.extracted_text)
+        const s = await translateTe(d.subject.replace(/\s+/g, ' '))
+        const b = body ? await translateTe(body, (i, n) => live && setTrState(`Translating to Telugu… ${Math.round((i / Math.max(1, n)) * 100)}%`)) : ''
+        if (!live) return
+        setTr({ s, b }); setTrState(null)
+        if (session) supabase.rpc('gl_save_telugu', { p_id: d.id, p_subject: s, p_body: b }).then(() => {})
+      } catch (e) { if (live) { setTrState(null); setTr(null); setErr(e instanceof Error ? e.message : String(e)) } }
+    })()
+    return () => { live = false }
+  }, [d, session])
   useEffect(() => {
     if (!d) return
     const keys = refKeys(d.reference_nos)
@@ -43,7 +62,7 @@ export default function DocView() {
   if (d === undefined) return <Spinner />
   if (!d) return <div className="card p-8 text-center"><ErrorBox msg={err} />This document is not available. <Link className="underline" to="/">Back to library</Link></div>
   const link = docLink(d.id)
-  const msg = lang === 'te' ? messageTe(d, link) : messageEn(d, link)
+  const msg = lang === 'en' ? messageEn(d, link) : lang === 'te' || !tr ? messageTe(d, link) : messageTeFull(d, tr.s, tr.b, link)
   const url = d.file_path ? fileUrl(d.file_path) : ''
   const canEdit = !!session && (d.uploaded_by === session.user.id || isMod)
 
@@ -76,13 +95,15 @@ export default function DocView() {
     <div className="lg:col-span-2 space-y-4">
       <div className="card p-4 lg:sticky lg:top-20">
         <div className="flex items-center justify-between mb-2"><div className="font-bold">WhatsApp message</div>
-          <div className="flex rounded-lg border border-slate-300 overflow-hidden text-sm">{(['te', 'en'] as const).map(l => <button key={l} className={'px-3 h-8 ' + (lang === l ? 'bg-navy-800 text-white' : 'bg-white')} onClick={() => setLang(l)}>{l === 'te' ? 'తెలుగు' : 'English'}</button>)}</div></div>
-        <pre className="whitespace-pre-wrap text-sm bg-[#e7fbe0] border border-[#c7eebb] rounded-xl p-3 max-h-[50vh] overflow-auto font-sans">{msg}</pre>
+          <div className="flex rounded-lg border border-slate-300 overflow-hidden text-sm">{(['full', 'te', 'en'] as const).map(l => <button key={l} className={'px-3 h-8 ' + (lang === l ? 'bg-navy-800 text-white' : 'bg-white')} onClick={() => setLang(l)}>{l === 'full' ? 'పూర్తి తెలుగు' : l === 'te' ? 'చిన్నది' : 'English'}</button>)}</div></div>
+        {lang === 'full' && trState && <div className="text-sm text-navy-700 mb-2 animate-pulse">⏳ {trState}</div>}
+        {lang === 'full' && !trState && !tr && <div className="text-xs text-amber-700 mb-2">Full Telugu text is not available right now; showing the short message.</div>}
+        <pre className="whitespace-pre-wrap text-sm bg-[#e7fbe0] border border-[#c7eebb] rounded-xl p-3 max-h-[60vh] overflow-auto font-sans">{msg}</pre>
         <div className="grid grid-cols-2 gap-2 mt-3">
           <button className="btn-primary" onClick={async () => { const ok = await copyText(msg); setCopied(ok); setTimeout(() => setCopied(false), 2000) }}>{copied ? '✓ Copied' : '📋 Copy'}</button>
-          <a className="btn bg-[#25D366] text-white hover:brightness-105" href={waLink(msg)} target="_blank" rel="noopener">Share on WhatsApp</a>
+          <button className="btn bg-[#25D366] text-white hover:brightness-105" disabled={lang === 'full' && !!trState} onClick={() => shareText(msg)}>Share on WhatsApp</button>
         </div>
-        <p className="text-[11px] text-slate-500 mt-2">Telugu is prepared automatically from the subject; names and numbers stay as in the original.</p>
+        <p className="text-[11px] text-slate-500 mt-2">“పూర్తి తెలుగు” is a machine translation of the whole order (Google Translate); check names, numbers and dates against the original copy. “చిన్నది” is the short version.</p>
       </div>
       {(related.length > 0 || citedBy.length > 0) && <div className="card p-4">
         {related.length > 0 && <><div className="font-bold mb-2">Referred orders in the library</div><List items={related} /></>}
@@ -102,7 +123,7 @@ function EditModal({ d, onClose, onSaved }: { d: Doc; onClose: () => void; onSav
   return <div className="fixed inset-0 z-50 bg-black/40 flex items-start justify-center p-4 overflow-y-auto" onClick={onClose}>
     <form className="card w-full max-w-2xl p-5 mt-10" onClick={e => e.stopPropagation()} onSubmit={async e => {
       e.preventDefault(); setBusy(true); setErr(null)
-      const r = await supabase.from('gl_docs').update({ ...f, organisation: f.organisation || null, doc_no: f.doc_no || null, doc_date: f.doc_date || null, issued_by: f.issued_by || null, reference_nos: f.reference_nos || null, category: f.category || null }).eq('id', d.id)
+      const r = await supabase.from('gl_docs').update({ ...f, ...(f.subject !== d.subject ? { subject_te: null } : {}), organisation: f.organisation || null, doc_no: f.doc_no || null, doc_date: f.doc_date || null, issued_by: f.issued_by || null, reference_nos: f.reference_nos || null, category: f.category || null }).eq('id', d.id)
       setBusy(false); if (r.error) setErr(errText(r.error)); else onSaved()
     }}>
       <div className="flex justify-between mb-3"><h2 className="font-bold text-lg">Edit details</h2><button type="button" className="btn-ghost h-8" onClick={onClose}>✕</button></div>

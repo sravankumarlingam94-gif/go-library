@@ -68,6 +68,8 @@ export default function Add() {
         extracted_text: it.text?.slice(0, 290000) || null, file_path: path, file_name: it.name, mime_type: it.file.type, size_bytes: it.file.size, sha256: it.sha, pages: it.pages ?? null }).select('id').single()
       if (ins.error) throw ins.error
       patch(it.key, { status: 'saved', savedId: ins.data.id, note: '' })
+      // Prepare and store the full Telugu text now, so every reader gets it instantly.
+      import('../lib/body').then(async B => { try { const body = B.extractBody(it.text); const s = await B.translateTe(f.subject); const b = body ? await B.translateTe(body) : ''; await supabase.rpc('gl_save_telugu', { p_id: ins.data.id, p_subject: s, p_body: b }) } catch { /* the document page will try again */ } })
     } catch (e) { patch(it.key, { status: 'ready', note: errText(e) }) }
   }
   const ready = items.filter(i => i.status === 'ready')

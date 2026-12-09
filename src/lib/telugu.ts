@@ -155,7 +155,7 @@ export const KIND_EN: Record<string, string> = { GO: 'Government Order (G.O.)', 
 
 export const fmtD = (d: string | null | undefined) => { if (!d) return ''; const [y, m, dd] = d.slice(0, 10).split('-'); return `${dd}.${m}.${y}` }
 
-export type Doc = { id: string; kind: string; doc_no: string | null; doc_date: string | null; issued_by: string | null; organisation: string | null; subject: string; reference_nos: string | null; category: string | null; file_path: string | null; mime_type: string | null; uploader_name: string | null; created_at: string; uploaded_by: string | null; deleted_at?: string | null; pages?: number | null }
+export type Doc = { subject_te?: string | null; body_te?: string | null; extracted_text?: string | null; id: string; kind: string; doc_no: string | null; doc_date: string | null; issued_by: string | null; organisation: string | null; subject: string; reference_nos: string | null; category: string | null; file_path: string | null; mime_type: string | null; uploader_name: string | null; created_at: string; uploaded_by: string | null; deleted_at?: string | null; pages?: number | null }
 
 export function messageTe(d: Doc, link: string): string {
   const org = d.organisation ? (ORG_TE[d.organisation] ?? toTelugu(d.organisation)) + ' ' : ''
@@ -175,5 +175,18 @@ export function messageEn(d: Doc, link: string): string {
   L.push('', `📝 *Subject:* ${d.subject.replace(/\s+/g, ' ').trim()}`)
   if (d.reference_nos) L.push('', `📎 References: ${d.reference_nos}`)
   L.push('', `🔗 Full copy: ${link}`)
+  return L.join('\n')
+}
+
+/** Full Telugu message: header, translated subject and the translated text of the order. */
+export function messageTeFull(d: Doc, subjectTe: string, bodyTe: string, link: string): string {
+  const org = d.organisation ? (ORG_TE[d.organisation] ?? toTelugu(d.organisation)) + ' ' : ''
+  const L = [`📢 *${org}${KIND_TE[d.kind] || 'పత్రం'}*`]
+  if (d.doc_no || d.doc_date) L.push(`📄 *${d.doc_no || ''}*${d.doc_date ? `  |  📅 తేదీ: ${fmtD(d.doc_date)}` : ''}`)
+  if (d.issued_by) L.push(`✍️ జారీ చేసినవారు: ${toTelugu(d.issued_by)}`)
+  L.push('', `📝 *విషయం:* ${subjectTe || toTelugu(d.subject)}`)
+  if (d.reference_nos) L.push('', `📎 సూచనలు: ${d.reference_nos}`)
+  if (bodyTe) L.push('', '━━━━━━━━━━━━━━', '*పూర్తి వివరాలు (తెలుగులో):*', '', bodyTe.trim(), '━━━━━━━━━━━━━━')
+  L.push('', `🔗 అసలు ప్రతి (English): ${link}`)
   return L.join('\n')
 }

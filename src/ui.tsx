@@ -45,3 +45,10 @@ export function copyText(t: string): Promise<boolean> {
 }
 function legacy(t: string) { const a = document.createElement('textarea'); a.value = t; a.style.position = 'fixed'; a.style.opacity = '0'; document.body.appendChild(a); a.select(); let ok = false; try { ok = document.execCommand('copy') } catch { ok = false } a.remove(); return ok }
 export const waLink = (t: string) => 'https://wa.me/?text=' + encodeURIComponent(t)
+/** Opens the phone's share sheet (WhatsApp appears there); falls back to WhatsApp Web with the text. */
+export async function shareText(t: string) {
+  const nav = navigator as Navigator & { share?: (d: { text: string }) => Promise<void> }
+  if (nav.share && /Android|iPhone|iPad/i.test(navigator.userAgent)) { try { await nav.share({ text: t }); return } catch { /* cancelled */ return } }
+  if (t.length > 1800) { await copyText(t); alert('The message is long, so it has been copied. Paste it in WhatsApp.'); window.open('https://web.whatsapp.com/', '_blank'); return }
+  window.open(waLink(t), '_blank')
+}
