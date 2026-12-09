@@ -66,13 +66,30 @@ ${text}
 """`
 }
 
+// Google retires model names often, so ask which "flash" models this key can use, newest first.
+let MODELS: string[] | null = null
+async function flashModels(key: string): Promise<string[]> {
+  if (MODELS) return MODELS
+  try {
+    const r = await fetch(`https://generativelanguage.googleapis.com/v1beta/models?pageSize=200&key=${encodeURIComponent(key)}`)
+    const j = await r.json()
+    const names = ((j?.models || []) as { name: string; supportedGenerationMethods?: string[] }[])
+      .filter(m => (m.supportedGenerationMethods || []).includes('generateContent'))
+      .map(m => m.name.replace(/^models\//, ''))
+      .filter(n => /^gemini-[\d.]+-flash$/.test(n))
+      .sort((a, b) => parseFloat(b.split('-')[1]) - parseFloat(a.split('-')[1]))
+    if (names.length) MODELS = names
+    return names
+  } catch { return [] }
+}
 async function gemini(key: string, p: string): Promise<string> {
-  const models = [Deno.env.get('GEMINI_MODEL'), 'gemini-2.5-flash', 'gemini-flash-latest', 'gemini-2.0-flash'].filter(Boolean) as string[]
+  const listed = await flashModels(key)
+  const models = [...new Set([Deno.env.get('GEMINI_MODEL'), ...listed, 'gemini-3.8-flash', 'gemini-flash-latest', 'gemini-2.5-flash'].filter(Boolean) as string[])]
   let last = ''
   for (const m of models) {
     const r = await fetch(`https://generativelanguage.googleapis.com/v1beta/models/${m}:generateContent?key=${encodeURIComponent(key)}`, {
       method: 'POST', headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ contents: [{ role: 'user', parts: [{ text: p }] }], generationConfig: { temperature: 0.5, maxOutputTokens: 8192, ...(m.includes('2.5') ? { thinkingConfig: { thinkingBudget: 0 } } : {}) } }),
+      body: JSON.stringify({ contents: [{ role: 'user', parts: [{ text: p }] }], generationConfig: { temperature: 0.5, maxOutputTokens: 16384, ...(/-2\.5-/.test(m) ? { thinkingConfig: { thinkingBudget: 0 } } : {}) } }),
     })
     const j = await r.json().catch(() => ({}))
     if (r.ok) {
@@ -82,7 +99,7 @@ async function gemini(key: string, p: string): Promise<string> {
       continue
     }
     last = `${r.status} ${j?.error?.message || ''}`
-    if (r.status === 404 || r.status === 400 && /model/i.test(last)) continue
+    if (r.status === 404 || r.status === 400 && /model|thinking/i.test(last)) continue
     if (r.status === 429) throw new Error('busy')
     if (r.status === 400 || r.status === 403) throw new Error('key: ' + last)
   }
