@@ -13,4 +13,4 @@ export function errText(e: unknown): string {
   if (/Failed to fetch|NetworkError/i.test(m)) return 'No internet connection. Please try again.'
   return m
 }
-export const APP_VERSION = '1.1'
+export const APP_VERSION = '1.2'

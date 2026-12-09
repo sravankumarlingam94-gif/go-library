@@ -3,14 +3,14 @@ import { Link } from 'react-router-dom'
 import { supabase, errText, BUCKET } from '../lib/supabase'
 import { useAuth } from '../lib/auth'
 import { detectKind, detectOrg, detectCategory } from '../lib/meta'
-import { messageTe, type Doc } from '../lib/telugu'
+import { messageTe, messageTeFull, type Doc } from '../lib/telugu'
 import { DocFields, docLink } from './DocView'
-import { ErrorBox, copyText, waLink } from '../ui'
+import { ErrorBox, copyText, shareText } from '../ui'
 
 type F = { kind: string; organisation: string; doc_no: string; doc_date: string; issued_by: string; subject: string; reference_nos: string; category: string }
 type Item = {
   key: string; name: string; file?: File; status: 'waiting' | 'reading' | 'ready' | 'saving' | 'saved' | 'duplicate' | 'error'
-  note?: string; f: F; filled: string[]; text?: string; pages?: number; sha?: string; savedId?: string; dupId?: string
+  note?: string; f: F; filled: string[]; te?: { s: string; b: string }; teState?: string; text?: string; pages?: number; sha?: string; savedId?: string; dupId?: string
 }
 const EMPTY: F = { kind: 'Other', organisation: '', doc_no: '', doc_date: '', issued_by: '', subject: '', reference_nos: '', category: '' }
 
@@ -67,9 +67,16 @@ export default function Add() {
       const ins = await supabase.from('gl_docs').insert({ kind: f.kind, organisation: f.organisation || null, doc_no: f.doc_no || null, doc_date: f.doc_date || null, issued_by: f.issued_by || null, subject: f.subject.trim(), reference_nos: f.reference_nos || null, category: f.category || null,
         extracted_text: it.text?.slice(0, 290000) || null, file_path: path, file_name: it.name, mime_type: it.file.type, size_bytes: it.file.size, sha256: it.sha, pages: it.pages ?? null }).select('id').single()
       if (ins.error) throw ins.error
-      patch(it.key, { status: 'saved', savedId: ins.data.id, note: '' })
-      // Prepare and store the full Telugu text now, so every reader gets it instantly.
-      import('../lib/body').then(async B => { try { const body = B.extractBody(it.text); const s = await B.translateTe(f.subject); const b = body ? await B.translateTe(body) : ''; await supabase.rpc('gl_save_telugu', { p_id: ins.data.id, p_subject: s, p_body: b }) } catch { /* the document page will try again */ } })
+      patch(it.key, { status: 'saved', savedId: ins.data.id, note: '', teState: 'Preparing the full Telugu message…' })
+      // Translate the whole letter now and store it, so every reader gets it instantly.
+      import('../lib/body').then(async B => {
+        try {
+          const body = B.extractBody(it.text); const s = await B.translateTe(f.subject)
+          const b = body ? await B.translateTe(body, (i, n) => patch(it.key, { teState: `Translating the full letter to Telugu… ${Math.round(i / Math.max(1, n) * 100)}%` })) : ''
+          patch(it.key, { te: { s, b }, teState: '' })
+          await supabase.rpc('gl_save_telugu', { p_id: ins.data.id, p_subject: s, p_body: b })
+        } catch { patch(it.key, { teState: 'Full Telugu translation could not be prepared now — open the document to try again.' }) }
+      })
     } catch (e) { patch(it.key, { status: 'ready', note: errText(e) }) }
   }
   const ready = items.filter(i => i.status === 'ready')
@@ -104,11 +111,11 @@ function ItemCard({ it, onChange, onSave, onRemove }: { it: Item; onChange: (f: 
     <div className="p-4">
       {it.note && <div className={'text-sm mb-3 ' + (it.status === 'error' ? 'text-red-700' : it.status === 'duplicate' ? 'text-amber-800' : 'text-slate-600')}>{(it.status === 'reading' || it.status === 'waiting') && <span className="inline-block w-3 h-3 mr-2 border-2 border-navy-300 border-t-navy-800 rounded-full animate-spin align-middle" />}{it.note}
         {it.dupId && <> <Link className="underline font-semibold" to={`/d/${it.dupId}`}>Open it</Link></>}</div>}
-      {it.status === 'saved' && it.savedId && <SavedBox id={it.savedId} d={previewDoc} />}
+      {it.status === 'saved' && it.savedId && <SavedBox id={it.savedId} d={previewDoc} te={it.te} teState={it.teState} />}
       {(it.status === 'ready' || it.status === 'saving' || (it.status === 'duplicate' && it.f.subject)) && <>
         {it.filled.length > 0 && <div className="text-xs text-emerald-700 mb-2">✓ {it.filled.length} details filled from the document (green). Check once.</div>}
         <DocFields f={it.f} s={s} hl={it.filled} />
-        <details className="mt-3"><summary className="text-sm font-semibold cursor-pointer">Telugu WhatsApp message preview</summary><pre className="whitespace-pre-wrap text-sm bg-[#e7fbe0] border border-[#c7eebb] rounded-xl p-3 mt-2 font-sans">{messageTe(previewDoc, '(link after saving)')}</pre></details>
+        <details className="mt-3"><summary className="text-sm font-semibold cursor-pointer">Short Telugu preview (the full letter is translated after you save)</summary><pre className="whitespace-pre-wrap text-sm bg-[#e7fbe0] border border-[#c7eebb] rounded-xl p-3 mt-2 font-sans">{messageTe(previewDoc, '(link after saving)')}</pre></details>
         {it.text && <button type="button" className="text-xs underline mt-2" onClick={() => setShowText(!showText)}>{showText ? 'Hide' : 'Show'} text read from the document</button>}
         {showText && <pre className="mt-2 max-h-48 overflow-auto text-xs whitespace-pre-wrap bg-slate-50 p-2 rounded border">{it.text?.trim()}</pre>}
         {it.status !== 'duplicate' && <div className="flex justify-end mt-3"><button className="btn-primary" disabled={it.status === 'saving'} onClick={onSave}>{it.status === 'saving' ? 'Saving…' : 'Save to library'}</button></div>}
@@ -116,12 +123,17 @@ function ItemCard({ it, onChange, onSave, onRemove }: { it: Item; onChange: (f: 
     </div>
   </div>
 }
-function SavedBox({ id, d }: { id: string; d: Doc }) {
-  const [c, setC] = useState(false); const msg = messageTe({ ...d, id }, docLink(id))
-  return <div className="flex flex-wrap gap-2 items-center">
-    <span className="text-sm text-emerald-800 font-semibold mr-auto">Saved. Share it now:</span>
-    <button className="btn-primary h-9" onClick={async () => { setC(await copyText(msg)); setTimeout(() => setC(false), 2000) }}>{c ? '✓ Copied' : '📋 Copy Telugu message'}</button>
-    <a className="btn h-9 bg-[#25D366] text-white" href={waLink(msg)} target="_blank" rel="noopener">WhatsApp</a>
-    <Link className="btn-ghost h-9 bg-white" to={`/d/${id}`}>Open</Link>
+function SavedBox({ id, d, te, teState }: { id: string; d: Doc; te?: { s: string; b: string }; teState?: string }) {
+  const [c, setC] = useState(false)
+  const msg = te ? messageTeFull({ ...d, id }, te.s, te.b, docLink(id)) : messageTe({ ...d, id }, docLink(id))
+  return <div>
+    <div className="flex flex-wrap gap-2 items-center">
+      <span className="text-sm text-emerald-800 font-semibold mr-auto">Saved. {te ? 'Full Telugu message ready — share it now:' : ''}</span>
+      <button className="btn-primary h-9" disabled={!te && !!teState && !teState.startsWith('Full')} onClick={async () => { setC(await copyText(msg)); setTimeout(() => setC(false), 2000) }}>{c ? '✓ Copied' : '📋 Copy Telugu message'}</button>
+      <button className="btn h-9 bg-[#25D366] text-white" disabled={!te && !!teState && !teState.startsWith('Full')} onClick={() => shareText(msg)}>WhatsApp</button>
+      <Link className="btn-ghost h-9 bg-white" to={`/d/${id}`}>Open</Link>
+    </div>
+    {teState && <div className={'text-sm mt-2 ' + (teState.startsWith('Full') ? 'text-amber-700' : 'text-navy-700 animate-pulse')}>⏳ {teState}</div>}
+    {te && <details className="mt-2"><summary className="text-sm font-semibold cursor-pointer">See the full Telugu message</summary><pre className="whitespace-pre-wrap text-sm bg-[#e7fbe0] border border-[#c7eebb] rounded-xl p-3 mt-2 font-sans max-h-[50vh] overflow-auto">{msg}</pre></details>}
   </div>
 }
